@@ -20,7 +20,7 @@ jobs:
         with:
           components: clippy
       - name: Build
-        run: cargo build --locked --features mimalloc --verbose
+        run: cargo build --locked --features tcmalloc --verbose
       - name: Test
         run: cargo test --locked --verbose
       - name: Clippy
