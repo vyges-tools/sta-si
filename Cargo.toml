@@ -22,7 +22,7 @@ suite = []
 tcmalloc = ["dep:vyges-tcmalloc-lib"]
 
 [dependencies]
-vyges-loom = { git = "https://github.com/vyges-tools/loom", branch = "repin-b6cfa691", features = ["gzip"] }
+vyges-loom = { git = "https://github.com/vyges-tools/loom", branch = "main", features = ["gzip"] }
 vyges-events = { git = "https://github.com/vyges-tools/events", branch = "main", default-features = false }
 
 # The binary's allocator on Linux: the TCMalloc the reference links for all of its code (BUILD.bazel
