@@ -164,7 +164,7 @@ dependencies = [
 [[package]]
 name = "vyges-loom"
 version = "0.1.57"
-source = "git+https://github.com/vyges-tools/loom?branch=main#0106a0cbbaaed5dab5f2627483cc966ddd6c0266"
+source = "git+https://github.com/vyges-tools/loom?branch=main#37208197b2ad444f8fca857ea62e8a98ac9bb6bb"
 dependencies = [
  "miniz_oxide",
  "regex",

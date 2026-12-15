@@ -671,6 +671,13 @@ fn path_end(s: &mut String, p: &crate::sta::CheckPath, fields: Fields, digits: u
     if let Some((pin, rise)) = &p.tgt_pin {
         out(c.line(pin, None, None, None, Some(tgt.time + p.tgt_network_delay), false, Some(*rise)));
     }
+    if p.macro_tree != 0.0 {
+        t += p.macro_tree;
+        // the reference writes a hold check's increment with the opposite sign to the time's step
+        // (`ReportPath::reportRequired`)
+        let shown = if p.max { p.macro_tree } else { -p.macro_tree };
+        out(c.line("macro clock tree delay", None, None, Some(shown), Some(t), false, None));
+    }
     out(c.line(&p.margin_what, None, None, Some(p.required - t), Some(p.required), false, None));
     out(c.line("data required time", None, None, None, Some(p.required), false, None));
     out(c.dashes());

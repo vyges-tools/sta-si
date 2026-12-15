@@ -14,19 +14,21 @@
 //!    arc into an output gets a sense with the constants substituted (`Sim::functionSense`): none
 //!    when its input is constant or the output no longer depends on it — the arc is cut — else
 //!    positive, negative or non-unate, which narrows the edges the arc pairs.
+//! 4. [`find_conditions`]: the `when` conditions of those instances the constants decide. An arc
+//!    or a check whose condition is false is off, and so is one without a condition when a
+//!    conditional one between the same pins is true ([`Sim::disabled_cond`]).
 //!
 //! The search then (`SearchPred0`, `searchThruSimEdge`): starts nowhere and arrives nowhere at a
 //! pin held at 0 or 1, so a constant net carries no arrival and no check; a pin held `rising`
 //! (`falling`) lets only its rising (falling) transitions through.
 //!
-//! Not modelled: an arc's `when` condition and `mode` (the reader keeps neither), and a clock
-//! gate's `clock_gating_integrated_cell` output, which the reference sets to 0 when its clock or
+//! Not modelled: a timing group's `mode` (the reader does not keep it), and a clock gate's `clock_gating_integrated_cell` output, which the reference sets to 0 when its clock or
 //! enable is 0.
 
-use crate::liberty::{Dir, Lib};
+use crate::liberty::{Arc, Cell, Constraint, Dir, Lib};
 use vyges_loom::liberty_func::Func;
 use crate::netlist::Netlist;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 /// A pin's value, as the reference's `LogicValue` (unknown is absence).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -123,6 +125,9 @@ pub struct Sim {
     /// The sense of each arc of an annotated instance, by `(instance, from pin, to pin)`. An arc
     /// absent here keeps its library sense.
     pub sense: HashMap<(String, String, String), Sense>,
+    /// The `when` conditions the constants decide, by instance and then by condition as written.
+    /// An instance no constant reaches is absent: the reference looks only at annotated ones.
+    pub cond: HashMap<String, HashMap<String, bool>>,
     /// What was not applied, and why (for the run's warnings).
     pub warnings: Vec<String>,
 }
@@ -138,10 +143,55 @@ impl Sim {
         self.value.get(name).is_none_or(|v| v.passes(lane))
     }
 
+    /// `Sim::isDisabledCond`: is the arc or check from `from` to `to` of `inst` off by its
+    /// condition? A conditional one is when its condition is 0. One without a condition yields to
+    /// a conditional one between the same pins, of ANY role, whose condition is 1 and which has an
+    /// arc to every edge (`[rise, fall]`) this one has: asap7's clock gate states a condition on
+    /// one edge alone, and yielding to that would leave the other edge untimed.
+    pub fn disabled_cond(&self, inst: &str, cell: &Cell, from: &str, to: &str, when: &str, edges: [bool; 2]) -> bool {
+        let Some(decided) = self.cond.get(inst) else { return false };
+        if !when.is_empty() {
+            return decided.get(when) == Some(&false);
+        }
+        arc_sets(cell, from, to)
+            .any(|(w, e)| decided.get(w) == Some(&true) && (0..2).all(|l| !edges[l] || e[l]))
+    }
+
     /// Nothing held, nothing narrowed.
     pub fn is_empty(&self) -> bool {
         self.value.is_empty() && self.sense.is_empty()
     }
+}
+
+/// The edges of `to` a check constrains, `[rise, fall]`: those it has a table for.
+pub fn check_edges(c: &Constraint) -> [bool; 2] {
+    [!c.rise.values.is_empty(), !c.fall.values.is_empty()]
+}
+
+/// The edges of the output an arc drives, `[rise, fall]`.
+pub fn arc_edges(a: &Arc) -> [bool; 2] {
+    [a.out_edges.drives(true), a.out_edges.drives(false)]
+}
+
+/// `LibertyCell::timingArcSets(from, to)`: every arc and check between two pins, of any role, as
+/// its condition and the edges of `to` it has.
+fn arc_sets<'c>(cell: &'c Cell, from: &'c str, to: &str) -> impl Iterator<Item = (&'c str, [bool; 2])> {
+    cell.pins.get(to).into_iter().flat_map(move |p| {
+        let checks = [&p.setup, &p.hold, &p.recovery, &p.removal].into_iter().flatten();
+        let checks = checks.filter(move |c| c.related_pin == from).map(|c| (c.when.as_str(), check_edges(c)));
+        let arcs = p.arcs.iter().filter(move |a| a.related_pin == from).map(|a| (a.when.as_str(), arc_edges(a)));
+        arcs.chain(checks)
+    })
+}
+
+/// Every distinct `when` condition of `cell`'s arcs and checks.
+pub fn conditions(cell: &Cell) -> BTreeSet<&str> {
+    let of = |p| {
+        let p: &crate::liberty::Pin = p;
+        let checks = [&p.setup, &p.hold, &p.recovery, &p.removal].into_iter().flatten().map(|c| c.when.as_str());
+        p.arcs.iter().map(|a| a.when.as_str()).chain(checks).filter(|w| !w.is_empty())
+    };
+    cell.pins.values().flat_map(of).collect()
 }
 
 /// The design as the propagation walks it: for each net its driver and its loads, for each pin
@@ -213,6 +263,7 @@ pub fn run(nl: &Netlist, lib: &Lib, cases: &[CaseSpec]) -> Sim {
     seed_constants(&c, cases, &mut st);
     propagate_constants(&c, &mut st);
     find_disabled_edges(&c, &mut st);
+    find_conditions(&c, &mut st);
     st.sim
 }
 
@@ -345,9 +396,9 @@ fn propagate_constants(c: &Conn, st: &mut State) {
 }
 
 /// The value the instance's pins hold, for an expression of its cell.
-fn pin_values<'s>(st: &'s State, inst: &str) -> impl Fn(&str) -> Option<bool> + 's {
+fn pin_values<'s>(sim: &'s Sim, inst: &str) -> impl Fn(&str) -> Option<bool> + 's {
     let pre = format!("{inst}/");
-    move |port: &str| st.sim.value.get(&format!("{pre}{port}")).and_then(|v| v.constant())
+    move |port: &str| sim.value.get(&format!("{pre}{port}")).and_then(|v| v.constant())
 }
 
 /// `Sim::evalInstance`: each output from its function; a tri-state one only while enabled.
@@ -361,7 +412,7 @@ fn eval_instance(c: &Conn, st: &mut State, k: usize) {
             continue;
         }
         let Some(f) = p.function.as_deref().and_then(|f| Func::parse_in(f, is_port)) else { continue };
-        let vals = pin_values(st, &inst.name);
+        let vals = pin_values(&st.sim, &inst.name);
         let value = match p.three_state().and_then(|t| Func::parse_in(t, is_port)) {
             // `three_state` is the DISABLE: enabled when it is 0
             Some(dis) => match eval(&dis, &vals) {
@@ -397,7 +448,7 @@ fn find_disabled_edges(c: &Conn, st: &mut State) {
                     Some(Sense::None)
                 } else {
                     let f = p.function.as_deref().and_then(|f| Func::parse_in(f, is_port));
-                    let vals = pin_values(st, &inst.name);
+                    let vals = pin_values(&st.sim, &inst.name);
                     match f {
                         Some(f) if f.ports().contains(&from.as_str()) => {
                             let enabled = p.three_state().and_then(|t| Func::parse_in(t, is_port)).map(|d| eval(&d, &vals));
@@ -414,6 +465,24 @@ fn find_disabled_edges(c: &Conn, st: &mut State) {
                     st.sim.sense.insert((inst.name.clone(), from.clone(), to.clone()), s);
                 }
             }
+        }
+    }
+}
+
+/// The conditions of each annotated instance that the held pins decide. Each distinct condition is
+/// evaluated once per instance: a memory repeats a few on every data bit.
+fn find_conditions(c: &Conn, st: &mut State) {
+    for &k in &st.annotate {
+        let inst = &c.nl.insts[k];
+        let Some(cell) = c.lib.cell(&inst.cell) else { continue };
+        let vals = pin_values(&st.sim, &inst.name);
+        let decided: HashMap<String, bool> = conditions(cell)
+            .into_iter()
+            .filter_map(|w| Some((w.to_string(), eval(&Func::parse_in(w, |p| cell.pins.contains_key(p))?, &vals)?)))
+            .collect();
+        drop(vals);
+        if !decided.is_empty() {
+            st.sim.cond.insert(inst.name.clone(), decided);
         }
     }
 }

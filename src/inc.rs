@@ -364,6 +364,11 @@ impl IncGraph {
             {
                 return None;
             }
+            // A `when` condition the old cell does not state was never looked at: the constants of
+            // this instance may decide it, which only the full pass works out.
+            if !crate::sim::conditions(new_cell).is_subset(&crate::sim::conditions(old_cell)) {
+                return None;
+            }
             let iref = nl.insts.iter().find(|i| &i.name == inst)?;
             for (pin, net) in &iref.conns {
                 // footprint must match: same pin, same direction in both cells.

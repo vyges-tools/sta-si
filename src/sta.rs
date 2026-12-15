@@ -846,6 +846,9 @@ pub struct CheckPath {
     /// `library setup time`, `library hold time`, `library recovery time`,
     /// `library removal time` or `output external delay`
     pub margin_what: String,
+    /// The macro's own clock-tree delay taken out of the required time on an ideal clock (negative),
+    /// printed only when it is not 0
+    pub macro_tree: f64,
     pub required: f64,
     pub slack: f64,
 }
@@ -2022,13 +2025,15 @@ fn build_report(
                 .with_code("STA-DISABLE-TIMING"),
         );
     }
-    // The checks of data pin `pin` of `inst` that a disable leaves: one is not made when its
+    let sim = crate::sim::run(nl, lib, &job.case_values);
+    // The checks of data pin `pin` of `inst` that a disable or a condition leaves: one is not made when its
     // clock pin is disabled (`checkEdgeEnabled` needs `searchFrom` of the check's from vertex) or
     // when the instance or cell disables the check arc itself (a `-from`/`-to` names checks too;
-    // "all" does not).
-    let enabled_check = |inst: &crate::netlist::Inst, pin: &str, c: &Constraint| -> bool {
+    // "all" does not), or when the constants make the check's `when` false (`isDisabledCond`).
+    let enabled_check = |inst: &crate::netlist::Inst, cell: &crate::liberty::Cell, pin: &str, c: &Constraint| -> bool {
         !disables.pin(Some(&inst.name), Some(&inst.cell), &c.related_pin)
             && !disables.arc(&inst.name, &inst.cell, &c.related_pin, pin, true)
+            && !sim.disabled_cond(&inst.name, cell, &c.related_pin, pin, &c.when, crate::sim::check_edges(c))
     };
     // the recovery / removal pins among them: the reference reports their checks in their own
     // path group, `asynchronous`
@@ -2123,7 +2128,7 @@ fn build_report(
                         ck_lane_list.push((idx, lane));
                     }
                     if cell.is_seq {
-                        let setup = checks_of(&cell.pins[pin].setup, |c| enabled_check(inst, pin, c));
+                        let setup = checks_of(&cell.pins[pin].setup, |c| enabled_check(inst, cell, pin, c));
                         if !setup.is_empty() {
                             is_endpoint[idx] = true; // data pin = setup capture endpoint
                             flop_d.push((idx, setup, ck_key));
@@ -2131,7 +2136,7 @@ fn build_report(
                                 latch_d.insert(idx);
                             }
                         }
-                        let hold = checks_of(&cell.pins[pin].hold, |c| enabled_check(inst, pin, c));
+                        let hold = checks_of(&cell.pins[pin].hold, |c| enabled_check(inst, cell, pin, c));
                         if !hold.is_empty() {
                             flop_hold.push((idx, hold, ck_key));
                         }
@@ -2145,13 +2150,13 @@ fn build_report(
                         // setup/hold groups, so nothing above ever names it. On a real
                         // block that is not a rounding error — sky130 `dfrtp` reset pins
                         // account for roughly a fifth of the design's hold checks.
-                        let recovery = checks_of(&cell.pins[pin].recovery, |c| enabled_check(inst, pin, c));
+                        let recovery = checks_of(&cell.pins[pin].recovery, |c| enabled_check(inst, cell, pin, c));
                         if !recovery.is_empty() {
                             is_endpoint[idx] = true;
                             flop_d.push((idx, recovery, ck_key));
                             async_end.insert(idx);
                         }
-                        let removal = checks_of(&cell.pins[pin].removal, |c| enabled_check(inst, pin, c));
+                        let removal = checks_of(&cell.pins[pin].removal, |c| enabled_check(inst, cell, pin, c));
                         if !removal.is_empty() {
                             flop_hold.push((idx, removal, ck_key));
                             async_end.insert(idx);
@@ -2335,7 +2340,7 @@ fn build_report(
     // ---- constants: case analysis, logic values, ties (the reference's `Sim`) ----------
     // A pin held at 0 or 1 starts nothing and is reached by nothing; an arc whose output no
     // longer depends on its input is cut; a pin held rising / falling passes one edge.
-    let sim = crate::sim::run(nl, lib, &job.case_values);
+    // (run before pass 1, whose checks need the conditions it decides)
     for w in &sim.warnings {
         vyges_events::emit(
             &vyges_events::Event::new("vyges-sta-si", vyges_events::Severity::Warn, format!("case analysis: {w}"))
@@ -2404,10 +2409,12 @@ fn build_report(
                     dis_cut[o_idx] += 1;
                     continue;
                 }
+                // an arc its `when` condition takes out carries no arrival and sets no slew
+                let on = !sim.disabled_cond(&inst.name, cell, &arc.related_pin, opin, &arc.when, crate::sim::arc_edges(arc));
                 let mut lanes = ALL_LANES;
                 for (il, row) in lanes.iter_mut().enumerate() {
                     for (ol, ok) in row.iter_mut().enumerate() {
-                        *ok = sense.is_none_or(|s| s.pairs(il, ol)) && pass_lane(i_idx, il) && pass_lane(o_idx, ol);
+                        *ok = on && sense.is_none_or(|s| s.pairs(il, ol)) && pass_lane(i_idx, il) && pass_lane(o_idx, ol);
                     }
                 }
                 let latch_dq = is_latch_d_to_q(cell, arc);
@@ -2707,7 +2714,8 @@ fn build_report(
     let dis_src: Vec<bool> = (0..n).map(|v| !held[v] && indeg[v] == 0 && sim_cut[v] == 0 && dis_cut[v] > 0).collect();
     // the cut counts' last use: they only sort roots (0.09 GiB on a 5.7M-pin design kept to the end)
     drop((sim_cut, dis_cut));
-    let sim_narrows = out_edges.iter().flatten().any(|e| e.lanes != ALL_LANES);
+    // a condition the constants decide is re-read on a swap only by a full pass
+    let sim_narrows = !sim.cond.is_empty() || out_edges.iter().flatten().any(|e| e.lanes != ALL_LANES);
 
     // ---- on-chip variation model ----------------------------------------
     // Refines the flat late/early scalar derate. POCV (statistical) wins when a
@@ -2743,10 +2751,14 @@ fn build_report(
         flop_d.iter().chain(&flop_hold).any(|(_, cons, _)| cons.windows(2).any(|w| w[0].clk_edge != w[1].clk_edge));
     // a data check's required time follows another pin's arrival, which the fast path does not
     // re-derive
+    // A macro's own clock-tree delay, taken out on an ideal clock (see `macro_ck`), is not carried
+    // by the fast path.
+    let macro_trees = !job.ideal_clocks.is_empty()
+        && nl.insts.iter().any(|i| lib.cell(&i.cell).is_some_and(|c| c.is_macro));
     // A latch D->Q arc is outside the order, so the incremental cone walk would not see it.
     let has_latch_dq = out_edges.iter().flatten().any(|e| e.latch_dq);
     let simple_ctx = capture && spef.is_none() && !pocv && !aocv && !job.pba && !fall_launch && !mixed_capture && !sim_narrows
-        && job.data_check_cmds.is_empty() && !has_latch_dq;
+        && job.data_check_cmds.is_empty() && !has_latch_dq && !macro_trees;
     let mut inc_setup: Vec<SetupRec> = Vec::new();
     let mut inc_hold: Vec<HoldRec> = Vec::new();
     let pocv_sigma = job.pocv_sigma;
@@ -3034,6 +3046,35 @@ fn build_report(
         }
         ideal_slew.shrink();
     }
+    // The clock pins of MACROS on an ideal clock whose library states the macro's own clock-tree
+    // delay (`min_` / `max_clock_tree_path`). The macro was characterized with a real clock tree
+    // inside, so its clock-to-Q and its checks include that delay; an ideal clock has none, and the
+    // reference takes it out of both: of the clock-to-Q at launch (`PathVisitor::visitFromPath`)
+    // and of the required time at capture, setup and hold alike (`PathEndCheck::requiredTimeNoCrpr`).
+    let mut macro_ck: HashMap<usize, &crate::liberty::Pin> = HashMap::new();
+    if macro_trees {
+        for inst in &nl.insts {
+            let Some(cell) = lib.cell(&inst.cell).filter(|c| c.is_macro) else { continue };
+            for (pin, _) in &inst.conns {
+                let Some(p) = cell.pins.get(pin).filter(|p| p.clock_tree_paths.iter().any(|g| !g.is_empty())) else { continue };
+                if let Some(v) = keys.pin(&inst.name, pin).filter(|&v| ideal_slew[v].is_some()) {
+                    macro_ck.insert(v, p);
+                }
+            }
+        }
+    }
+    // ⛔ It is read at the slew that REACHES the pin through the network, not at the ideal clock's:
+    // the reference takes the path's slew there (`Path::slew`, the graph's), and puts the ideal
+    // slew in only for the clock-to-Q (`edgeFromSlew`) and the check (`checkEdgeClkSlew`). The
+    // passes below carry the ideal one along the network, so the network's own is kept beside it,
+    // per analysis (early, late), and only when a macro needs it.
+    let net_slew: std::cell::RefCell<[HashMap<usize, [f64; 2]>; 2]> = Default::default();
+    // that delay at clock pin `ck`, on its transition `lane`; 0 elsewhere
+    let macro_tree = |ck: Option<usize>, lane: usize, late: bool| -> f64 {
+        let Some((c, p)) = ck.and_then(|c| macro_ck.get(&c).map(|p| (c, p))) else { return 0.0 };
+        let sin = net_slew.borrow()[late as usize].get(&c).map_or(input_slew, |s| s[lane]);
+        p.clk_tree_delay(sin, lane == 0, late)
+    };
     // Guarded on having RESOLVED at least one declared clock source. With none we
     // cannot tell a missing `create_clock` from a clock port this model failed to
     // locate, and declining every check would turn that model gap into a silently
@@ -3184,6 +3225,12 @@ fn build_report(
         // each lane's predecessor AND the predecessor's lane: an inverting arc feeds the other edge,
         // and a reported path has to follow the edge that set the slack, node by node.
         let mut from: Vec<[Pred; 2]> = vec![[None; 2]; n];
+        // this pass finds the ideal clock network's own slews (see `net_slew`)
+        let keep_net = !macro_ck.is_empty() && fixed_slew.is_none();
+        if keep_net {
+            net_slew.borrow_mut()[late as usize].clear();
+        }
+        let own_slew = |u: usize, of: &[[f64; 2]]| net_slew.borrow()[late as usize].get(&u).copied().unwrap_or(of[u]);
         // a driver lane's slew has been set by one of its arcs (merged from then on)
         let mut slew_set = vec![[false; 2]; n];
         // a lane whose slew is computed though the constants stop its arrival: the reference's
@@ -3249,7 +3296,7 @@ fn build_report(
             }
             // the single pass: this vertex's slew is final, so the wires of the net it drives
             if let Some(h) = at_pop {
-                h(u, slew[u]);
+                h(u, own_slew(u, &slew));
             }
             for e in &out_edges[u] {
                 // Outside the order (see `Edge::latch_dq`), and nothing crosses it here: a latch
@@ -3276,7 +3323,18 @@ fn build_report(
                         for l in 0..2 {
                             // an ideal clock network: no wire delay, the clock transition
                             let (d, sink_slew) = match ideal_slew[v] {
-                                Some(isl) => (0.0, isl[l].max(f64::MIN_POSITIVE)),
+                                Some(isl) => {
+                                    if keep_net {
+                                        let s = if at_pop.is_some() {
+                                            pass_wires.borrow().as_ref().expect("the single pass's wires").1[*i][l]
+                                        } else {
+                                            ns[*i][l]
+                                        };
+                                        let s = if s > 0.0 { s } else { own_slew(u, &slew)[l] };
+                                        net_slew.borrow_mut()[late as usize].entry(v).or_default()[l] = s;
+                                    }
+                                    (0.0, isl[l].max(f64::MIN_POSITIVE))
+                                }
                                 None if at_pop.is_some() => {
                                     let w = pass_wires.borrow();
                                     let (d, s) = w.as_ref().expect("the single pass's wires");
@@ -3410,7 +3468,8 @@ fn build_report(
                                 if !a_in.is_finite() && !slew_only[u][il] {
                                     continue;
                                 }
-                                let sin = slew[u][il];
+                                // into an ideal network only the slew is used, and only as its own
+                                let sin = if keep_net && ideal_slew[v].is_some() { own_slew(u, &slew)[il] } else { slew[u][il] };
                                 // CCS-into-RC: drive the effective capacitance (resistive
                                 // shielding), iterating Ceff <-> output transition to a
                                 // self-consistent point rather than a single lumped pass.
@@ -3490,12 +3549,21 @@ fn build_report(
                                 };
                                 // an ideal clock network: no cell delay, the clock transition
                                 let (d, sout) = match ideal_slew[v] {
-                                    Some(isl) => (0.0, isl[ol]),
+                                    Some(isl) => {
+                                        if keep_net {
+                                            // merged as any driver's: the worse over its arcs
+                                            let mut m = net_slew.borrow_mut();
+                                            let s = &mut m[late as usize].entry(v).or_insert([f64::NAN; 2])[ol];
+                                            *s = if late { s.max(sout) } else { s.min(sout) };
+                                        }
+                                        (0.0, isl[ol])
+                                    }
                                     None => (d, sout),
                                 };
                                 let stage = depth[u][il] + 1;
                                 let derate = cell_derate(late, stage);
-                                let nom = arr_nom[u][il] + d * derate;
+                                let tree = if arc.clk_edge.is_some() { macro_tree(Some(u), il, late) } else { 0.0 };
+                                let nom = arr_nom[u][il] + d * derate - tree;
                                 // per-stage delay sigma: LVF table (slew/load-dependent)
                                 // when present, else the global pocv_sigma fraction. The LVF
                                 // table is the analysis's own: `std_dev` when given, else the
@@ -5127,12 +5195,13 @@ fn build_report(
                 let cl = usize::from(c.clk_edge == ClkEdge::Fall);
                 let ck_slew = check_clk_slew(cap, cl, true);
                 let mut best = (f64::INFINITY, ck_slew, cl);
+                let tree = macro_tree(cap, cl, false);
                 for ce in tag_edges(cap, cl) {
                     let crpr = match (lck.filter(|_| !via), cap) {
                         (Some(l), Some(c)) => crpr_credit(l, run.edge, c, cl, ce, true),
                         _ => 0.0,
                     };
-                    let base = cap_arr(cap, cl, ce, 0) + edge_relation(pl, from_end.clock.as_deref(), run.edge, pc, to_end.clock.as_deref(), ce).0 + shift + crpr - unc(to_end.clock.as_deref(), true);
+                    let base = cap_arr(cap, cl, ce, 0) - tree + edge_relation(pl, from_end.clock.as_deref(), run.edge, pc, to_end.clock.as_deref(), ce).0 + shift + crpr - unc(to_end.clock.as_deref(), true);
                     if base < best.0 {
                         best = (base, ck_slew, ce);
                     }
@@ -5199,7 +5268,7 @@ fn build_report(
                             let cl = usize::from(c.clk_edge == ClkEdge::Fall);
                             let ck_slew = check_clk_slew(cap, cl, true);
                             for ce in tag_edges(cap, cl) {
-                                let cap_early = cap_arr(cap, cl, ce, 0);
+                                let cap_early = cap_arr(cap, cl, ce, 0) - macro_tree(cap, cl, false);
                                 let crpr = match (lck_c, cap) {
                                     (Some(lc), Some(cc)) => crpr_credit(lc, run.edge, cc, cl, ce, true),
                                     _ => 0.0,
@@ -5547,7 +5616,7 @@ fn build_report(
                     }
                     EdgeKind::Cell(arc) => {
                         let (d, so) = cell_dly(arc, s, b);
-                        t += d;
+                        t += d - arc.clk_edge.map_or(0.0, |ce| macro_tree(Some(a), usize::from(ce == ClkEdge::Fall), true));
                         s = so;
                     }
                 }
@@ -5707,7 +5776,7 @@ fn build_report(
                                 (Some(lc), Some(cc)) => crpr_credit(lc, run.edge, cc, cl, ce, false),
                                 _ => 0.0,
                             };
-                            let cap_late = cap_arr(cap, cl, ce, 1);
+                            let cap_late = cap_arr(cap, cl, ce, 1) - macro_tree(cap, cl, true);
                             let hold_rel = hold_relation(idx, pl, from_end.clock.as_deref(), run.edge, pc, to_end.clock.as_deref(), ce) + shift;
                             let base = crpr - cap_late - hold_rel - unc(to_end.clock.as_deref(), false);
                             let sl = a + base - c.eval_edge(l == 0, ck_slew, early_slew[idx][l]);
@@ -6021,6 +6090,7 @@ fn build_report(
                     uncertainty,
                     crpr: 0.0,
                     tgt_pin: None,
+                    macro_tree: 0.0,
                     margin_what: "output external delay".to_string(),
                     required,
                     slack: if max { required - arrival } else { arrival - required },
@@ -6057,17 +6127,19 @@ fn build_report(
                     let cap_early = cap_arr(cap, cl, ce, 0);
                     let ck_slew = check_clk_slew(cap, cl, true);
                     let rel = edge_relation(pl, from_end.clock.as_deref(), run.edge, pc, to_end.clock.as_deref(), ce).0 + shift;
-                    let req = cap_early + rel + crpr - unc(to_end.clock.as_deref(), true) - c.eval_edge(l == 0, ck_slew, late_slew[v][l]);
-                    (req, cl, ce, cap_early, rel, crpr)
+                    let tree = macro_tree(cap, cl, false);
+                    let req = cap_early + rel + crpr - unc(to_end.clock.as_deref(), true) - tree - c.eval_edge(l == 0, ck_slew, late_slew[v][l]);
+                    (req, cl, ce, cap_early, rel, crpr, tree)
                 } else {
                     let cap_late = cap_arr(cap, cl, ce, 1);
                     let ck_slew = check_clk_slew(cap, cl, false);
                     let rel = hold_relation(v, pl, from_end.clock.as_deref(), run.edge, pc, to_end.clock.as_deref(), ce) + shift;
-                    let req = cap_late + rel + unc(to_end.clock.as_deref(), false) - crpr + c.eval_edge(l == 0, ck_slew, early_slew[v][l]);
-                    (req, cl, ce, cap_late, rel, crpr)
+                    let tree = macro_tree(cap, cl, true);
+                    let req = cap_late + rel + unc(to_end.clock.as_deref(), false) - crpr - tree + c.eval_edge(l == 0, ck_slew, early_slew[v][l]);
+                    (req, cl, ce, cap_late, rel, crpr, tree)
                 }
             });
-            let (req, cl, ce, cap_arr, rel, crpr) = if max {
+            let (req, cl, ce, cap_arr, rel, crpr, tree) = if max {
                 terms.min_by(|a, b| a.0.total_cmp(&b.0))?
             } else {
                 terms.max_by(|a, b| a.0.total_cmp(&b.0))?
@@ -6098,6 +6170,7 @@ fn build_report(
                     uncertainty: -unc(Some(tgt_name), true),
                     crpr: open_crpr,
                     tgt_pin: cap.map(|c| (desc(c), cl == 1)),
+                    macro_tree: 0.0,
                     margin_what: "time borrowed from endpoint".to_string(),
                     required: launch + open + borrow,
                     slack,
@@ -6132,6 +6205,7 @@ fn build_report(
                 uncertainty: if max { -unc(Some(tgt_name), true) } else { unc(Some(tgt_name), false) },
                 crpr: if max { crpr } else { -crpr },
                 tgt_pin: cap.map(|c| (desc(c), cl == 0)),
+                macro_tree: -tree,
                 margin_what: format!("library {check} time"),
                 required: launch + req,
                 slack: if max { launch + req - arrival } else { arrival - launch - req },
