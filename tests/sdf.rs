@@ -161,3 +161,45 @@ fn async_reset_pin_gets_recovery_and_removal() {
     assert!(out.contains("(RECOVERY RESET_B (posedge CLK) (0.110000:0.110000:0.110000))"), "recovery:\n{out}");
     assert!(out.contains("(REMOVAL RESET_B (posedge CLK) (0.070000:0.070000:0.070000))"), "removal:\n{out}");
 }
+
+/// Rule (`SdfWriter::writeIopaths`, `writeCheck`): a timing group's `sdf_cond` goes into the file —
+/// around an IOPATH, on the data port of a check (the start condition) and on its clock port (the
+/// end). Written without it, a check for a mode the instance is not in is made in simulation: here
+/// the 500 ns placeholder.
+#[test]
+fn a_timing_groups_sdf_condition_is_written() {
+    let table = |k: &str, v: f64| format!("{k} (scalar) {{ values (\"{v}\"); }} ");
+    let check = |kind: &str, attrs: &str, rise: f64, fall: f64| format!("timing () {{ related_pin : \"CK\"; timing_type : {kind}; {attrs} {} {} }} ", table("rise_constraint", rise), table("fall_constraint", fall));
+    let q = |attrs: &str, v: f64| {
+        format!("timing () {{ related_pin : \"CK\"; timing_type : rising_edge; {attrs} {} {} {} {} }} ", table("cell_rise", v), table("cell_fall", v), table("rise_transition", 0.01), table("fall_transition", 0.01))
+    };
+    let text = format!(
+        r#"library (l) {{ time_unit : "1ns"; capacitive_load_unit (1, pf);
+        cell (M) {{ area : 1; ff (IQ, IQN) {{ clocked_on : "CK"; next_state : "D"; }}
+        pin (CK) {{ direction : input; clock : true; }} pin (W) {{ direction : input; }}
+        pin (D) {{ direction : input; {} {} {} {} }}
+        pin (Q) {{ direction : output; function : "IQ"; {} {} }} }} }}"#,
+        check("setup_rising", "when : \"W\"; sdf_cond : \"W == 1'b1\";", 0.1, 0.1),
+        check("setup_rising", "when : \"!W\"; sdf_cond : \"W == 1'b0\";", 500.0, 500.0),
+        check("hold_rising", "sdf_cond_start : \"s\"; sdf_cond_end : \"e\";", 0.1, 0.2),
+        check("removal_rising", "", 0.3, 0.3),
+        q("when : \"W\"; sdf_cond : \"W == 1'b1\";", 0.4),
+        q("", 0.5),
+    );
+    let lib = Lib::parse(&text).unwrap();
+    let nl = netlist::parse("module k ( clk, d, w, q ); input clk, d, w; output q;\n M m ( .CK(clk), .D(d), .W(w), .Q(q) );\nendmodule").unwrap();
+    let job = StaJob::parse("design: k\nnetlist: x\nlib: x\nclock: clk 10.0\ninput_slew: 0.02\noutput_load: 0.0\ninput_delay: 0.0\n", ".").unwrap();
+    let out = sdf::emit("k", &nl, &lib, None, &Timer::build(&nl, &lib, &job, None).unwrap());
+    let lines: Vec<&str> = out.lines().map(str::trim).filter(|l| ["SETUP", "HOLD", "REMOVAL", "IOPATH"].iter().any(|k| l.contains(k))).collect();
+    let t = |v: f64| format!("({v:.6}:{v:.6}:{v:.6})");
+    let want = [
+        format!("(COND W == 1'b1 (IOPATH CK Q {} {}))", t(0.4), t(0.4)),
+        format!("(IOPATH CK Q {} {})", t(0.5), t(0.5)),
+        format!("(SETUP (COND W == 1'b1 D) (COND W == 1'b1 (posedge CK)) {})", t(0.1)),
+        format!("(SETUP (COND W == 1'b0 D) (COND W == 1'b0 (posedge CK)) {})", t(500.0)),
+        format!("(HOLD (COND s (posedge D)) (COND e (posedge CK)) {})", t(0.1)),
+        format!("(HOLD (COND s (negedge D)) (COND e (posedge CK)) {})", t(0.2)),
+        format!("(REMOVAL D (posedge CK) {})", t(0.3)),
+    ];
+    assert_eq!(lines, want);
+}

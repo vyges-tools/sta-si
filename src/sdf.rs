@@ -44,6 +44,15 @@ fn triple(v: f64) -> String {
     format!("({v:.6}:{v:.6}:{v:.6})")
 }
 
+/// `what`, under the library's SDF condition `cond` when it states one.
+fn conditional(cond: &str, what: String) -> String {
+    if cond.is_empty() {
+        what
+    } else {
+        format!("(COND {cond} {what})")
+    }
+}
+
 /// The input edge whose delay an IOPATH carries for output edge `out_rise`, or None when no
 /// input edge drives that output edge (the IOPATH then writes `()` for it).
 ///
@@ -85,7 +94,10 @@ fn net_load(nl: &Netlist, lib: &Lib, net: &str) -> f64 {
 ///     line without a data edge; otherwise one line per data edge that has a table, with
 ///     `(posedge D)` / `(negedge D)` — SDF needs the data edge to carry two values;
 ///   * each value is that edge's table at the clock slew on the check's clock edge and the data
-///     slew on that data edge (the timer's `eval_edge`), not the worse of the two at one slew.
+///     slew on that data edge (the timer's `eval_edge`), not the worse of the two at one slew;
+///   * the group's `sdf_cond` goes with it, its start on the data port and its end on the clock
+///     port. A library states a check per mode, and a check for a mode the instance is not in —
+///     a placeholder of hundreds of ns in a memory — would otherwise be made in simulation.
 fn check_lines(
     kind: &str,
     pin: &str,
@@ -94,7 +106,8 @@ fn check_lines(
     slew: impl Fn(&str, bool) -> f64,
 ) -> Vec<String> {
     let clk_rise = c.clk_edge == crate::liberty::ClkEdge::Rise;
-    let clk_spec = format!("({} {clk})", if clk_rise { "posedge" } else { "negedge" });
+    let clk_spec = conditional(&c.sdf_cond[1], format!("({} {clk})", if clk_rise { "posedge" } else { "negedge" }));
+    let data = |spec: String| conditional(&c.sdf_cond[0], spec);
     let cslew = slew(clk, clk_rise);
     let value = |data_rise: bool| {
         let table = if data_rise { &c.rise } else { &c.fall };
@@ -102,11 +115,11 @@ fn check_lines(
     };
     match (value(true), value(false)) {
         (Some(r), Some(f)) if crate::sta::fuzzy_equal(r as f32, f as f32) => {
-            vec![format!("      ({kind} {pin} {clk_spec} {})", triple(r))]
+            vec![format!("      ({kind} {} {clk_spec} {})", data(pin.to_string()), triple(r))]
         }
         (r, f) => [(r, "posedge"), (f, "negedge")]
             .into_iter()
-            .filter_map(|(v, e)| v.map(|v| format!("      ({kind} ({e} {pin}) {clk_spec} {})", triple(v))))
+            .filter_map(|(v, e)| v.map(|v| format!("      ({kind} {} {clk_spec} {})", data(format!("({e} {pin})")), triple(v))))
             .collect(),
     }
 }
@@ -170,13 +183,8 @@ pub fn emit_compact(design: &str, nl: &Netlist, lib: &Lib, spef: Option<&Compact
                         _ => "()".to_string(),
                     }
                 };
-                iopaths.push(format!(
-                    "      (IOPATH {} {} {} {})",
-                    arc.related_pin,
-                    out.name,
-                    edge(true),
-                    edge(false),
-                ));
+                let path = format!("(IOPATH {} {} {} {})", arc.related_pin, out.name, edge(true), edge(false));
+                iopaths.push(format!("      {}", conditional(&arc.sdf_cond[0], path)));
             }
         }
 
