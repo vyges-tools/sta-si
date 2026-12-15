@@ -2289,8 +2289,7 @@ fn build_report(
         .iter()
         .filter_map(|i| lib.cell(&i.cell))
         // pulse width and period are `report_check_types` checks, not path ends — not these
-        // and `retaining_*`: the reference times its min analysis with them, this timer with the arc
-        .flat_map(|c| c.pins.values().flat_map(move |p| p.unmodelled_checks.iter().filter(|k| k.starts_with("non_seq") || k.starts_with("skew") || k.starts_with("retaining")).map(move |k| format!("{}/{} {k}", c.name, p.name))))
+        .flat_map(|c| c.pins.values().flat_map(move |p| p.unmodelled_checks.iter().filter(|k| k.starts_with("non_seq") || k.starts_with("skew")).map(move |k| format!("{}/{} {k}", c.name, p.name))))
         .collect();
     unmodelled.sort_unstable();
     unmodelled.dedup();
@@ -2301,7 +2300,7 @@ fn build_report(
                 "vyges-sta-si",
                 vyges_events::Severity::Warn,
                 format!(
-                    "{} library check(s) or min-analysis table(s) on cells in the design are not modelled ({}{})",
+                    "{} library check(s) on cells in the design are not modelled ({}{})",
                     unmodelled.len(),
                     head.join(", "),
                     if unmodelled.len() > head.len() { ", …" } else { "" }
@@ -2603,7 +2602,7 @@ fn build_report(
                     rc.pi_reduce(dn, cc, |k| pcap.get(&k).copied()).map(|(c2, rpi, c1)| (c2 / ff_per_cap, rpi, c1 / ff_per_cap))
                 });
                 for arc in arcs.iter().filter(|a| a.out_edges.drives(ol == 0)) {
-                    let (dt, st) = if ol == 0 { (&arc.cell_rise, &arc.rise_transition) } else { (&arc.cell_fall, &arc.fall_transition) };
+                    let (dt, st, _) = arc.gate_tables(ol == 0, mm == 1);
                     for (il, &sin) in spec.input_transition.iter().enumerate() {
                         let feeds = arc.feeds(il == 0, ol == 0); // the reference's edge pairs (latch D->Q, tri-state by kind)
                         if !feeds {
@@ -3401,11 +3400,10 @@ fn build_report(
                             if !arc.out_edges.drives(ol == 0) {
                                 continue;
                             }
-                            let (dt, st) = if ol == 0 {
-                                (&arc.cell_rise, &arc.rise_transition)
-                            } else {
-                                (&arc.cell_fall, &arc.fall_transition)
-                            };
+                            // `TimingArc::model`: the early pass is timed with the arc's
+                            // `retaining_*` tables where the library states them — the output's
+                            // earliest change, which a memory gives well before its access time.
+                            let (dt, st, lvf) = arc.gate_tables(ol == 0, late);
                             for il in 0..2 {
                                 // A SEQUENTIAL arc is launched by ONE clock edge, named by
                                 // Liberty as `timing_type : rising_edge` / `falling_edge`.
@@ -3484,7 +3482,7 @@ fn build_report(
                                 // as the output voltage changes" — there is no single Ceff,
                                 // and `report_dcalc` is "a placeholder" there. The DMP solve
                                 // answers a question CCS does not ask.
-                                let ccs_arc = !arc.ccs.is_empty();
+                                let ccs_arc = !arc.ccs.is_empty() && !arc.retained(ol == 0, late);
                                 let load = load_lanes[ol];
                                 let dmp = match (ccs_arc, shield[v][mm][ol]) {
                                     (false, Some((c2, rpi, c1))) => {
@@ -3572,7 +3570,7 @@ fn build_report(
                                 let sigma = if !pocv {
                                     0.0
                                 } else {
-                                    let lvf = arc.lvf_cell[ol].delay_sigma(late);
+                                    let lvf = lvf.delay_sigma(late);
                                     if !lvf.values.is_empty() {
                                         lvf.lookup(sin, leff)
                                     } else {

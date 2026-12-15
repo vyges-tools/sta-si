@@ -279,11 +279,8 @@ impl IncGraph {
                         if !arc.out_edges.drives(ol == 0) {
                             continue;
                         }
-                        let (dt, st) = if ol == 0 {
-                            (&arc.cell_rise, &arc.rise_transition)
-                        } else {
-                            (&arc.cell_fall, &arc.fall_transition)
-                        };
+                        // the early pass reads an arc's retaining tables (see `sta::timing`)
+                        let (dt, st, _) = arc.gate_tables(ol == 0, late);
                         for il in 0..2 {
                             let feeds = arc.feeds(il == 0, ol == 0); // the reference's edge pairs (latch D->Q, tri-state by kind)
                             if !feeds {
@@ -295,7 +292,7 @@ impl IncGraph {
                             }
                             let sin = lanes.slew[*u][il];
                             let leff = load_lanes[ol]; // no SPEF → no resistive shielding
-                            let (d, sout) = if !arc.ccs.is_empty() {
+                            let (d, sout) = if !arc.ccs.is_empty() && !arc.retained(ol == 0, late) {
                                 arc.ccs
                                     .delay_slew(ol == 0, sin, leff, 0.3, 0.7)
                                     .unwrap_or((dt.lookup(sin, leff), st.lookup(sin, leff)))
