@@ -9,7 +9,7 @@ STA report — design nonunate_clk
 
   worst path to y  (slack 0.5656 ns):
       arrival     slew   node
-       0.0000   0.0200   clk
+       0.0000   0.0800   clk
        0.0000   0.0800   cb0/A
        0.0000   0.0800   cb0/Y
        0.0000   0.0800   cb1/A
@@ -23,7 +23,7 @@ STA report — design nonunate_clk
   hold endpoints: 4    WHS: -1.0043 ns    THS: -1.9843 ns    [VIOLATED]
   worst hold path to y3  (slack -1.0043 ns):
       arrival     slew   node
-       0.0000   0.0200   clk
+       0.0000   0.0800   clk
        0.0000   0.0800   cb0/A
        0.0000   0.0800   cb0/Y
        0.0000   0.0800   cb1/A

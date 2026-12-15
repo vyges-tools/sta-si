@@ -1000,6 +1000,13 @@ impl Edge<'_> {
     fn searched(&self) -> bool {
         self.lanes != [[false; 2]; 2]
     }
+
+    /// A register's clock-to-output arc: it starts a new launch, and the clock does not go on
+    /// through it (`TimingRole::regClkToQ`). Any other arc out of a clock pin is an ordinary one:
+    /// an integrated clock gate's clock to its gated output is `combinational`.
+    fn launches(&self) -> bool {
+        matches!(&self.kind, EdgeKind::Cell(arc) if arc.clk_edge.is_some())
+    }
 }
 
 /// A receiver pin's load, `[analysis][edge]`: analysis 0 is EARLY (min caps, hold), 1 LATE
@@ -1056,6 +1063,8 @@ pub(crate) struct Timing {
     // driver that the timer looked its delays up at. The collapsed `slew` / `node_load` above
     // are one value per pin (the worst lane), which no single arc is computed from.
     slew_rf: Vec<[f64; 2]>,
+    /// an ideal clock's, at the clock pins it reaches (see `Timer::clock_slew_edge`)
+    ideal_ck: crate::inc::IdealClks,
     load_rf: Vec<[f64; 2]>,
     // The arrival each setup end's slack was taken against: the checked launching edge's and
     // data edge's, not the latest over them (`arrival`). NaN = not recorded (the incremental
@@ -1082,6 +1091,7 @@ impl Timing {
         endpoint_req: Vec<f64>,
         slew_rf: Vec<[f64; 2]>,
         load_rf: Vec<[f64; 2]>,
+        ideal_ck: crate::inc::IdealClks,
     ) -> Timing {
         Timing {
             label2idx: LabelIndex::new(&labels),
@@ -1098,6 +1108,7 @@ impl Timing {
             slew_rf,
             load_rf,
             check_arr: Vec::new(),
+            ideal_ck,
         }
     }
 }
@@ -1285,6 +1296,11 @@ impl Timer {
     /// for only one of an arc's two output edges.
     pub fn slew_edge(&self, p: PinId, rise: bool) -> f64 {
         self.timing.slew_rf.get(p).map_or(0.0, |s| s[usize::from(!rise)])
+    }
+    /// The slew a register's clock-to-output arcs and checks are looked up at, at clock pin `p`'s
+    /// edge `rise`: an ideal clock's own transition, else the pin's ([`Timer::slew_edge`]).
+    pub fn clock_slew_edge(&self, p: PinId, rise: bool) -> f64 {
+        self.timing.ideal_ck.get(&p).map_or_else(|| self.slew_edge(p, rise), |c| c.slew[usize::from(!rise)])
     }
     /// Setup-corner load on driver `p` for ONE output edge (`rise`, else fall), pF: Liberty
     /// pin caps may differ by edge (`rise_capacitance` / `fall_capacitance`), and each output
@@ -2806,9 +2822,12 @@ fn build_report(
     // let the last arc evaluated — in either analysis — decide every wire from that driver.
     let drvr_wave: std::cell::RefCell<[Vec<[Vec<crate::dmp::DriverWaveform>; 2]>; 2]> =
         std::cell::RefCell::new([vec![[Vec::new(), Vec::new()]; n], vec![[Vec::new(), Vec::new()]; n]]);
+    // ⛔ A clock pin that only passes the clock on (an integrated clock gate's: its arc to the gated
+    // output is combinational) launches nothing and ends no clock path. Taken for a register's, the
+    // clock stopped there and every register behind the gate lost its checks.
     let mut is_ck = vec![false; n];
     for &i in &ck_node_list {
-        is_ck[i] = true;
+        is_ck[i] = out_edges[i].is_empty() || out_edges[i].iter().any(Edge::launches);
     }
     // A clock pin has exactly ONE arrival: the time its triggering edge gets there. Early
     // and late may differ only because something DERATES them, never because they picked a
@@ -2942,10 +2961,8 @@ fn build_report(
             clock_reached[s] = true;
         }
         while let Some(u) = stack.pop() {
-            if is_ck[u] {
-                continue; // the clock edge stops here; CK->Q is a new launch
-            }
-            for e in out_edges[u].iter().filter(|e| e.searched() && !e.latch_dq) {
+            // the clock edge stops at a register's CK->Q, which is a new launch
+            for e in out_edges[u].iter().filter(|e| e.searched() && !e.latch_dq && !e.launches()) {
                 if !clock_reached[e.to] {
                     clock_reached[e.to] = true;
                     stack.push(e.to);
@@ -2969,10 +2986,7 @@ fn build_report(
             src_mask[s] = [1, 2];
         }
         while let Some(u) = stack.pop() {
-            if is_ck[u] {
-                continue;
-            }
-            for e in out_edges[u].iter().filter(|e| e.searched() && !e.latch_dq && clock_reached[e.to]) {
+            for e in out_edges[u].iter().filter(|e| e.searched() && !e.latch_dq && !e.launches() && clock_reached[e.to]) {
                 let mut m = src_mask[e.to];
                 for il in 0..2 {
                     for ol in 0..2 {
@@ -3012,13 +3026,21 @@ fn build_report(
     };
     // A register reached by the clock's fall launches on the fall (see `fall_launch`).
     let fall_launch = fall_launch || ck_lane_list.iter().any(|&(i, l)| l.is_some_and(|l| edge_bits(Some(i), l) & 2 != 0));
-    // IDEAL clock networks (an SDC clock with no `set_propagated_clock`): every pin from the
-    // source up to the register clock pins arrives at the source's own time — no network delay —
-    // with the clock transition as its slew, so a register's CK->Q is looked up at that slew. The
-    // reference's rule; a propagated clock is timed through its network as before.
+    // IDEAL clock networks (an SDC clock with no `set_propagated_clock`): every pin the clock
+    // reaches from its source, with the clock's transition and the source it came from.
+    //
+    // ⛔ The delays, the arrivals and the slews in it are the network's OWN, as anywhere else. The
+    // ideal ones are put in only where a register's clock is USED, as the reference does:
+    //   * a clock-to-output arc launches at the source's own time (`Search::clkPathArrival`) and is
+    //     looked up at the clock's transition (`GraphDelayCalc::edgeFromSlew`);
+    //   * a check captures at the source's own time (`PathEnd::checkTgtClkDelay`), its clock slew
+    //     the clock's transition (`GraphDelayCalc::checkEdgeClkSlew`).
+    // So a path that leaves the network as data (a clock driven off chip, into a register's D) has
+    // the delay of the network it came through. With the ideal values on every pin it had none.
+    //
     // per pin of an ideal clock's network, not per pin (a dense vector was 0.13 GiB on a 5.7M-pin
     // design); the reference keeps a clock's ideal slew on the clock, not on each vertex
-    let mut ideal_slew: ByNode<Option<[f64; 2]>> = ByNode::new(n, None);
+    let mut ideal_clk: ByNode<Option<(usize, [f64; 2])>> = ByNode::new(n, None);
     {
         let mut stack: Vec<usize> = Vec::new();
         for (src, sl) in &job.ideal_clocks {
@@ -3027,24 +3049,32 @@ fn build_report(
                 None => keys.port(src),
             };
             if let Some(nd) = node.filter(|&nd| !const_driver[nd]) {
-                *ideal_slew.entry(nd) = Some(*sl);
+                *ideal_clk.entry(nd) = Some((nd, *sl));
                 stack.push(nd);
             }
         }
         while let Some(u) = stack.pop() {
-            if is_ck[u] {
-                continue;
-            }
-            for e in out_edges[u].iter().filter(|e| e.searched() && !e.latch_dq) {
-                if ideal_slew[e.to].is_none() {
-                    let sl = ideal_slew[u];
-                    *ideal_slew.entry(e.to) = sl;
+            for e in out_edges[u].iter().filter(|e| e.searched() && !e.latch_dq && !e.launches()) {
+                if ideal_clk[e.to].is_none() {
+                    let c = ideal_clk[u];
+                    *ideal_clk.entry(e.to) = c;
                     stack.push(e.to);
                 }
             }
         }
-        ideal_slew.shrink();
+        ideal_clk.shrink();
     }
+    // The arrival an ideal clock has at pin `v`'s transition `lane`: its source's, on the edge that
+    // reaches that transition (the worse, where both do). None off an ideal network, or unreached.
+    let ideal_arr = |v: usize, lane: usize, arr: &[[f64; 2]], late: bool| -> Option<f64> {
+        let (src, _) = ideal_clk[v]?;
+        let bits = edge_bits(Some(v), lane);
+        (0..2usize)
+            .filter(|e| bits >> e & 1 == 1)
+            .map(|e| arr[src][e])
+            .filter(|a| a.is_finite())
+            .reduce(|a, b| if late { a.max(b) } else { a.min(b) })
+    };
     // The clock pins of MACROS on an ideal clock whose library states the macro's own clock-tree
     // delay (`min_` / `max_clock_tree_path`). The macro was characterized with a real clock tree
     // inside, so its clock-to-Q and its checks include that delay; an ideal clock has none, and the
@@ -3056,23 +3086,17 @@ fn build_report(
             let Some(cell) = lib.cell(&inst.cell).filter(|c| c.is_macro) else { continue };
             for (pin, _) in &inst.conns {
                 let Some(p) = cell.pins.get(pin).filter(|p| p.clock_tree_paths.iter().any(|g| !g.is_empty())) else { continue };
-                if let Some(v) = keys.pin(&inst.name, pin).filter(|&v| ideal_slew[v].is_some()) {
+                if let Some(v) = keys.pin(&inst.name, pin).filter(|&v| ideal_clk[v].is_some()) {
                     macro_ck.insert(v, p);
                 }
             }
         }
     }
-    // ⛔ It is read at the slew that REACHES the pin through the network, not at the ideal clock's:
-    // the reference takes the path's slew there (`Path::slew`, the graph's), and puts the ideal
-    // slew in only for the clock-to-Q (`edgeFromSlew`) and the check (`checkEdgeClkSlew`). The
-    // passes below carry the ideal one along the network, so the network's own is kept beside it,
-    // per analysis (early, late), and only when a macro needs it.
-    let net_slew: std::cell::RefCell<[HashMap<usize, [f64; 2]>; 2]> = Default::default();
-    // that delay at clock pin `ck`, on its transition `lane`; 0 elsewhere
-    let macro_tree = |ck: Option<usize>, lane: usize, late: bool| -> f64 {
-        let Some((c, p)) = ck.and_then(|c| macro_ck.get(&c).map(|p| (c, p))) else { return 0.0 };
-        let sin = net_slew.borrow()[late as usize].get(&c).map_or(input_slew, |s| s[lane]);
-        p.clk_tree_delay(sin, lane == 0, late)
+    // That delay at clock pin `ck`, on its transition `lane`; 0 elsewhere.
+    // ⛔ It is read at the slew that REACHES the pin through the network (`slews`, this analysis's),
+    // not at the ideal clock's: the reference takes the path's slew there (`Path::slew`).
+    let macro_tree = |ck: Option<usize>, lane: usize, late: bool, slews: &[[f64; 2]]| -> f64 {
+        ck.and_then(|c| macro_ck.get(&c).map(|p| p.clk_tree_delay(slews[c][lane], lane == 0, late))).unwrap_or(0.0)
     };
     // Guarded on having RESOLVED at least one declared clock source. With none we
     // cannot tell a missing `create_clock` from a clock port this model failed to
@@ -3224,12 +3248,6 @@ fn build_report(
         // each lane's predecessor AND the predecessor's lane: an inverting arc feeds the other edge,
         // and a reported path has to follow the edge that set the slack, node by node.
         let mut from: Vec<[Pred; 2]> = vec![[None; 2]; n];
-        // this pass finds the ideal clock network's own slews (see `net_slew`)
-        let keep_net = !macro_ck.is_empty() && fixed_slew.is_none();
-        if keep_net {
-            net_slew.borrow_mut()[late as usize].clear();
-        }
-        let own_slew = |u: usize, of: &[[f64; 2]]| net_slew.borrow()[late as usize].get(&u).copied().unwrap_or(of[u]);
         // a driver lane's slew has been set by one of its arcs (merged from then on)
         let mut slew_set = vec![[false; 2]; n];
         // a lane whose slew is computed though the constants stop its arrival: the reference's
@@ -3295,7 +3313,7 @@ fn build_report(
             }
             // the single pass: this vertex's slew is final, so the wires of the net it drives
             if let Some(h) = at_pop {
-                h(u, own_slew(u, &slew));
+                h(u, slew[u]);
             }
             for e in &out_edges[u] {
                 // Outside the order (see `Edge::latch_dq`), and nothing crosses it here: a latch
@@ -3313,28 +3331,15 @@ fn build_report(
                 // where a clock edge itself gets to must stop here. The indeg bookkeeping
                 // below still runs — only the value is withheld, so the topological walk
                 // is identical in both passes.
-                let blocked = block_seq && is_ck[u];
+                let blocked = block_seq && e.launches();
                 match &e.kind {
                     EdgeKind::Net(i) if !blocked => {
                         // interconnect: rise->rise, fall->fall, same delay, no derate.
                         // The sink slew is the transient-degraded value when available
                         // (>0), else the driver slew passes through unchanged.
                         for l in 0..2 {
-                            // an ideal clock network: no wire delay, the clock transition
-                            let (d, sink_slew) = match ideal_slew[v] {
-                                Some(isl) => {
-                                    if keep_net {
-                                        let s = if at_pop.is_some() {
-                                            pass_wires.borrow().as_ref().expect("the single pass's wires").1[*i][l]
-                                        } else {
-                                            ns[*i][l]
-                                        };
-                                        let s = if s > 0.0 { s } else { own_slew(u, &slew)[l] };
-                                        net_slew.borrow_mut()[late as usize].entry(v).or_default()[l] = s;
-                                    }
-                                    (0.0, isl[l].max(f64::MIN_POSITIVE))
-                                }
-                                None if at_pop.is_some() => {
+                            let (d, sink_slew) = match at_pop {
+                                Some(_) => {
                                     let w = pass_wires.borrow();
                                     let (d, s) = w.as_ref().expect("the single pass's wires");
                                     (d[*i][l], s[*i][l])
@@ -3345,7 +3350,7 @@ fn build_report(
                             // still re-expresses the driver's slew, and shifts the wire delay, at
                             // the LOAD's library thresholds (`LumpedCapDelayCalc::makeResult` →
                             // `thresholdAdjust`), float-stored. Never taken for one library.
-                            let (d, sink_slew) = match (sink_slew == 0.0 && ideal_slew[v].is_none(), port_drive.get(&u)) {
+                            let (d, sink_slew) = match (sink_slew == 0.0, port_drive.get(&u)) {
                                 (true, drive) => {
                                     let (th_d, th_l) = (drive.map_or_else(|| th_of(u), |pd| pd.th), th_of(v));
                                     if th_d != th_l {
@@ -3466,8 +3471,10 @@ fn build_report(
                                 if !a_in.is_finite() && !slew_only[u][il] {
                                     continue;
                                 }
-                                // into an ideal network only the slew is used, and only as its own
-                                let sin = if keep_net && ideal_slew[v].is_some() { own_slew(u, &slew)[il] } else { slew[u][il] };
+                                // a register launched by an ideal clock: at the clock's own time, not
+                                // the network's, and looked up at the clock's transition
+                                let ideal = ideal_clk[u].filter(|_| arc.clk_edge.is_some()).map(|(_, isl)| isl[il]);
+                                let sin = ideal.unwrap_or(slew[u][il]);
                                 // CCS-into-RC: drive the effective capacitance (resistive
                                 // shielding), iterating Ceff <-> output transition to a
                                 // self-consistent point rather than a single lumped pass.
@@ -3545,23 +3552,15 @@ fn build_report(
                                 } else {
                                     (dt.lookup(sin, leff), st.lookup(sin, leff))
                                 };
-                                // an ideal clock network: no cell delay, the clock transition
-                                let (d, sout) = match ideal_slew[v] {
-                                    Some(isl) => {
-                                        if keep_net {
-                                            // merged as any driver's: the worse over its arcs
-                                            let mut m = net_slew.borrow_mut();
-                                            let s = &mut m[late as usize].entry(v).or_insert([f64::NAN; 2])[ol];
-                                            *s = if late { s.max(sout) } else { s.min(sout) };
-                                        }
-                                        (0.0, isl[ol])
-                                    }
-                                    None => (d, sout),
+                                // (no stage and no variation either: the clock is the source's)
+                                let (nom_in, var_in, depth_in) = match ideal.and_then(|_| ideal_arr(u, il, &arr, late)) {
+                                    Some(a) => (a, 0.0, 0),
+                                    None => (arr_nom[u][il], var[u][il], depth[u][il]),
                                 };
-                                let stage = depth[u][il] + 1;
+                                let stage = depth_in + 1;
                                 let derate = cell_derate(late, stage);
-                                let tree = if arc.clk_edge.is_some() { macro_tree(Some(u), il, late) } else { 0.0 };
-                                let nom = arr_nom[u][il] + d * derate - tree;
+                                let tree = if arc.clk_edge.is_some() { macro_tree(Some(u), il, late, &slew) } else { 0.0 };
+                                let nom = nom_in + d * derate - tree;
                                 // per-stage delay sigma: LVF table (slew/load-dependent)
                                 // when present, else the global pocv_sigma fraction. The LVF
                                 // table is the analysis's own: `std_dev` when given, else the
@@ -3577,7 +3576,7 @@ fn build_report(
                                         pocv_sigma * d
                                     }
                                 };
-                                let var_c = var[u][il] + sigma * sigma;
+                                let var_c = var_in + sigma * sigma;
                                 let metric = if pocv {
                                     let band = n_sigma * var_c.sqrt();
                                     if late {
@@ -4415,7 +4414,11 @@ fn build_report(
     };
     // clock tag (`lane`, edge `e`) at pin `i`: its arrival and predecessor in analysis `mm`
     // (0 early, 1 late)
+    // (an ideal clock's is its source's, on that edge)
     let tag_arr = |i: usize, lane: usize, e: usize, mm: usize| -> f64 {
+        if let Some((src, _)) = ideal_clk[i] {
+            return if mm == 1 { late_arr[src][e] } else { early_arr[src][e] };
+        }
         match clk_tag.get(&i) {
             Some(t) if src_mask[i][lane] == 3 => t.arr[e][mm][lane],
             _ if mm == 1 => late_arr[i][lane],
@@ -4429,6 +4432,16 @@ fn build_report(
             _ => early_from[i][lane],
         }
     };
+    // what an ideal clock brings to each clock pin, for the paths reported from it, the SDF and the
+    // incremental timer
+    let ideal_ck: crate::inc::IdealClks = ck_node_list
+        .iter()
+        .filter_map(|&i| {
+            let (_, slew) = ideal_clk[i]?;
+            let at = |arr: &[[f64; 2]], late| std::array::from_fn(|l| ideal_arr(i, l, arr, late).unwrap_or(arr[i][l]));
+            Some((i, crate::inc::IdealClk { slew, arr: [at(&early_arr, false), at(&late_arr, true)], launches: is_ck[i] }))
+        })
+        .collect();
     // the capture clock arrival of a check on `cap`'s transition `cl` against clock edge `ce`
     let cap_arr = |cap: Option<usize>, cl: usize, ce: usize, mm: usize| -> f64 {
         cap.map(|i| tag_arr(i, cl, ce, mm)).filter(|a| a.is_finite()).unwrap_or(0.0)
@@ -4792,7 +4805,13 @@ fn build_report(
     // max; its report shows it, the setup check's capture clock path printing the min slews. Where
     // the two analyses load a clock pin alike (no capacitance ranges, no derate) they agree.
     let check_clk_slew = |cap: Option<usize>, cl: usize, setup: bool| -> f64 {
-        cap.map(|i| if setup { early_slew[i][cl] } else { late_slew[i][cl] }).unwrap_or(input_slew)
+        cap.map(|i| match ideal_clk[i] {
+            // an ideal clock's own transition (`checkEdgeClkSlew`)
+            Some((_, isl)) => isl[cl],
+            None if setup => early_slew[i][cl],
+            None => late_slew[i][cl],
+        })
+        .unwrap_or(input_slew)
     };
     // A latch opens on the edge before the one its setup check is against (`cl`): the enable
     // edge, a pulse width earlier (`CycleAccting`, latch setup role: the disable edge is the first
@@ -5114,7 +5133,8 @@ fn build_report(
     // The launches a pin keeps where CRPR tells them apart (see `crpr_cands`, and the hold side
     // below): each launch's clock pin spread (`CheckCrpr::maxCrpr`) prunes the others.
     let start_spread = |k: usize| -> f64 {
-        if !is_ck[k] {
+        // (an ideal clock has none: the reference credits only a propagated one)
+        if !is_ck[k] || ideal_clk[k].is_some() {
             return 0.0;
         }
         let l = ck_lane[k].unwrap_or(0);
@@ -5193,7 +5213,7 @@ fn build_report(
                 let cl = usize::from(c.clk_edge == ClkEdge::Fall);
                 let ck_slew = check_clk_slew(cap, cl, true);
                 let mut best = (f64::INFINITY, ck_slew, cl);
-                let tree = macro_tree(cap, cl, false);
+                let tree = macro_tree(cap, cl, false, &early_slew);
                 for ce in tag_edges(cap, cl) {
                     let crpr = match (lck.filter(|_| !via), cap) {
                         (Some(l), Some(c)) => crpr_credit(l, run.edge, c, cl, ce, true),
@@ -5266,7 +5286,7 @@ fn build_report(
                             let cl = usize::from(c.clk_edge == ClkEdge::Fall);
                             let ck_slew = check_clk_slew(cap, cl, true);
                             for ce in tag_edges(cap, cl) {
-                                let cap_early = cap_arr(cap, cl, ce, 0) - macro_tree(cap, cl, false);
+                                let cap_early = cap_arr(cap, cl, ce, 0) - macro_tree(cap, cl, false, &early_slew);
                                 let crpr = match (lck_c, cap) {
                                     (Some(lc), Some(cc)) => crpr_credit(lc, run.edge, cc, cl, ce, true),
                                     _ => 0.0,
@@ -5518,7 +5538,7 @@ fn build_report(
     let worst_endpoint = match (worst, worst_at) {
         // scored per edge: that launching edge's and data edge's own path
         (Some(v), Some((r, l))) => {
-            worst_path = crate::inc::lane_path(&labels, runs[r].late_arr, &late_slew, runs[r].late_from, v, l);
+            worst_path = crate::inc::lane_path(&labels, runs[r].late_arr, &late_slew, runs[r].late_from, &ideal_ck, true, v, l);
             labels[v].to_string()
         }
         (Some(mut v), None) => {
@@ -5613,8 +5633,13 @@ fn build_report(
                         }
                     }
                     EdgeKind::Cell(arc) => {
+                        let ck_lane = arc.clk_edge.map(|ce| usize::from(ce == ClkEdge::Fall));
+                        // a launch on an ideal clock: the clock's time and transition
+                        if let (Some(l), Some((_, isl))) = (ck_lane, ideal_clk[a]) {
+                            (t, s) = (ideal_arr(a, l, &late_arr, true).unwrap_or(t), isl[l]);
+                        }
                         let (d, so) = cell_dly(arc, s, b);
-                        t += d - arc.clk_edge.map_or(0.0, |ce| macro_tree(Some(a), usize::from(ce == ClkEdge::Fall), true));
+                        t += d - ck_lane.map_or(0.0, |l| macro_tree(Some(a), l, true, &late_slew));
                         s = so;
                     }
                 }
@@ -5774,7 +5799,7 @@ fn build_report(
                                 (Some(lc), Some(cc)) => crpr_credit(lc, run.edge, cc, cl, ce, false),
                                 _ => 0.0,
                             };
-                            let cap_late = cap_arr(cap, cl, ce, 1) - macro_tree(cap, cl, true);
+                            let cap_late = cap_arr(cap, cl, ce, 1) - macro_tree(cap, cl, true, &late_slew);
                             let hold_rel = hold_relation(idx, pl, from_end.clock.as_deref(), run.edge, pc, to_end.clock.as_deref(), ce) + shift;
                             let base = crpr - cap_late - hold_rel - unc(to_end.clock.as_deref(), false);
                             let sl = a + base - c.eval_edge(l == 0, ck_slew, early_slew[idx][l]);
@@ -5945,7 +5970,7 @@ fn build_report(
     // The path of the edge whose check set the slack — not the earliest lane at each node,
     // which can be the other edge's path printed beside this one's slack.
     let (worst_hold_endpoint, worst_hold_path) = match worst_hold {
-        Some((v, (r, l))) => (labels[v].to_string(), crate::inc::lane_path(&labels, runs[r].early_arr, &early_slew, runs[r].early_from, v, l)),
+        Some((v, (r, l))) => (labels[v].to_string(), crate::inc::lane_path(&labels, runs[r].early_arr, &early_slew, runs[r].early_from, &ideal_ck, false, v, l)),
         None => (String::new(), Vec::new()),
     };
 
@@ -6046,7 +6071,9 @@ fn build_report(
                 Some(_) => (instance_of(&labels[s0]).to_string(), format!("{} clocked by {}", reg_desc(s0, Some(s0l)), clk_name(src_name, src_inv))),
                 None => (labels[s0].to_string(), format!("input port clocked by {src_name}")),
             };
-            let src_network_delay = if k.is_some() { arr[s0][s0l] } else { 0.0 };
+            // (an ideal clock's own arrival, not its network's)
+            let start_arr = k.and_then(|_| ideal_ck.get(&s0)).map_or(arr[s0][s0l], |c| c.arr[mm][s0l]);
+            let src_network_delay = if k.is_some() { start_arr } else { 0.0 };
             let input_delay = if k.is_none() { Some((arr[s0][s0l], s0l == 0)) } else { None };
             let lines: Vec<PathLine> = chain[start..]
                 .iter()
@@ -6057,7 +6084,7 @@ fn build_report(
                     PathLine {
                         desc: desc(u),
                         rise: ul == 0,
-                        time: launch + arr[u][ul],
+                        time: launch + if clk_start { start_arr } else { arr[u][ul] },
                         slew,
                         cap: driver.contains(&u).then(|| node_load[u][mm][ul]),
                         clk_start,
@@ -6125,14 +6152,14 @@ fn build_report(
                     let cap_early = cap_arr(cap, cl, ce, 0);
                     let ck_slew = check_clk_slew(cap, cl, true);
                     let rel = edge_relation(pl, from_end.clock.as_deref(), run.edge, pc, to_end.clock.as_deref(), ce).0 + shift;
-                    let tree = macro_tree(cap, cl, false);
+                    let tree = macro_tree(cap, cl, false, &early_slew);
                     let req = cap_early + rel + crpr - unc(to_end.clock.as_deref(), true) - tree - c.eval_edge(l == 0, ck_slew, late_slew[v][l]);
                     (req, cl, ce, cap_early, rel, crpr, tree)
                 } else {
                     let cap_late = cap_arr(cap, cl, ce, 1);
                     let ck_slew = check_clk_slew(cap, cl, false);
                     let rel = hold_relation(v, pl, from_end.clock.as_deref(), run.edge, pc, to_end.clock.as_deref(), ce) + shift;
-                    let tree = macro_tree(cap, cl, true);
+                    let tree = macro_tree(cap, cl, true, &late_slew);
                     let req = cap_late + rel + unc(to_end.clock.as_deref(), false) - crpr - tree + c.eval_edge(l == 0, ck_slew, early_slew[v][l]);
                     (req, cl, ce, cap_late, rel, crpr, tree)
                 }
@@ -6308,6 +6335,7 @@ fn build_report(
         endpoint_req,
         slew_rf,
         load_rf,
+        ideal_ck,
     );
     timing.check_arr = check_arr;
 
@@ -6347,6 +6375,7 @@ fn build_report(
             in_edges,
             topo_pos,
             is_ck: is_ck.clone(),
+            ideal_ck: timing.ideal_ck.clone(),
             is_endpoint: timing.is_endpoint.clone(),
             excluded_setup: timing.excluded_setup.clone(),
             net_driver,

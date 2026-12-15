@@ -56,7 +56,11 @@ pub(crate) type Pred = Option<(usize, usize)>;
 
 /// The path into `v` on edge `l` (0 = rise, 1 = fall), followed lane by lane: every node at
 /// the edge the path actually carries there — what the reference reports for one path end.
-pub(crate) fn lane_path(labels: &crate::labels::Labels, arr: &[[f64; 2]], slew: &[[f64; 2]], from: &[[Pred; 2]], v: usize, l: usize) -> Vec<PathNode> {
+///
+/// Up to the register clock pin an ideal clock launches it from, the path is at the clock's own
+/// time and transition (`ideal`): the network's own delay is no part of it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn lane_path(labels: &crate::labels::Labels, arr: &[[f64; 2]], slew: &[[f64; 2]], from: &[[Pred; 2]], ideal: &IdealClks, late: bool, v: usize, l: usize) -> Vec<PathNode> {
     let mut chain = vec![(v, l)];
     let (mut v, mut l) = (v, l);
     while let Some((u, ul)) = from[v][l] {
@@ -64,15 +68,33 @@ pub(crate) fn lane_path(labels: &crate::labels::Labels, arr: &[[f64; 2]], slew: 
         (v, l) = (u, ul);
     }
     chain.reverse();
+    let launch = chain.iter().enumerate().find_map(|(at, &(i, k))| ideal.get(&i).filter(|c| c.launches).map(|c| (at, c.arr[usize::from(late)][k], c.slew)));
     chain
         .into_iter()
-        .map(|(i, k)| PathNode {
-            label: labels[i].to_string(),
-            arrival: arr[i][k],
-            slew: slew[i][k],
+        .enumerate()
+        .map(|(at, (i, k))| {
+            let (arrival, slew) = match launch {
+                Some((to, a, s)) if at <= to => (a, s[k]),
+                _ => (arr[i][k], slew[i][k]),
+            };
+            PathNode { label: labels[i].to_string(), arrival, slew }
         })
         .collect()
 }
+
+/// What an ideal clock brings to a clock pin, in place of its network's own arrival and slew.
+#[derive(Clone)]
+pub(crate) struct IdealClk {
+    /// the clock's transition, rise and fall
+    pub slew: [f64; 2],
+    /// its arrival, `[early, late][rise, fall]`
+    pub arr: [[f64; 2]; 2],
+    /// a register's pin, not one that only passes the clock on (an integrated clock gate's)
+    pub launches: bool,
+}
+
+/// Every clock pin an ideal clock reaches, by node.
+pub(crate) type IdealClks = HashMap<usize, IdealClk>;
 
 /// A setup capture endpoint whose required time depends on the data slew at the pin
 /// (`required = base − setup_constraint(ck_slew, data_slew)`); the clock-side `base`
@@ -100,7 +122,7 @@ pub(crate) struct HoldRec {
 
 /// Whether swapping `old` for `new` leaves the **clock network** untouched.
 ///
-/// This timer does not use ideal clocks: it builds a clock tree, finds the least common
+/// On a propagated clock this timer builds the clock tree, finds the least common
 /// ancestor of a launch/capture pair, and credits CRPR from the OCV spread there. So changing a
 /// flop's CK-pin capacitance changes clock arrival at *every other flop on that net* and shifts
 /// the CRPR credit of every pair whose common point lies below the change — emphatically not a
@@ -143,6 +165,7 @@ pub(crate) struct IncTopo {
     pub in_edges: Vec<Vec<InEdge>>, // reverse adjacency (node recompute)
     pub topo_pos: Vec<usize>,       // rank of each node in a valid topo order
     pub is_ck: Vec<bool>,
+    pub ideal_ck: IdealClks,
     pub is_endpoint: Vec<bool>,
     pub excluded_setup: Vec<bool>,
     pub net_driver: HashMap<String, usize>, // net name → driver node
@@ -286,11 +309,14 @@ impl IncGraph {
                             if !feeds {
                                 continue;
                             }
-                            let a_in = lanes.arr[*u][il];
-                            if !a_in.is_finite() {
+                            if !lanes.arr[*u][il].is_finite() {
                                 continue;
                             }
-                            let sin = lanes.slew[*u][il];
+                            // a launch on an ideal clock: the clock's time and transition
+                            let (a_in, sin) = match arc.clk_edge.and_then(|_| self.topo.ideal_ck.get(u)) {
+                                Some(c) => (c.arr[usize::from(late)][il], c.slew[il]),
+                                None => (lanes.arr[*u][il], lanes.slew[*u][il]),
+                            };
                             let leff = load_lanes[ol]; // no SPEF → no resistive shielding
                             let (d, sout) = if !arc.ccs.is_empty() && !arc.retained(ol == 0, late) {
                                 arc.ccs
@@ -593,7 +619,7 @@ impl IncGraph {
                 .map(|(l, _)| (v, l))
         });
         let (worst_endpoint, worst_path) = match worst_edge {
-            Some((v, l)) => (self.topo.labels[v].to_string(), lane_path(&self.topo.labels, &late.arr, &late.slew, &late.from, v, l)),
+            Some((v, l)) => (self.topo.labels[v].to_string(), lane_path(&self.topo.labels, &late.arr, &late.slew, &late.from, &self.topo.ideal_ck, true, v, l)),
             None => self.trace(worst, &arrival, &slew, &from),
         };
 
@@ -637,7 +663,7 @@ impl IncGraph {
             }
         }
         let (worst_hold_endpoint, worst_hold_path) = match worst_hold {
-            Some((v, l)) => (self.topo.labels[v].to_string(), lane_path(&self.topo.labels, &early.arr, &early.slew, &early.from, v, l)),
+            Some((v, l)) => (self.topo.labels[v].to_string(), lane_path(&self.topo.labels, &early.arr, &early.slew, &early.from, &self.topo.ideal_ck, false, v, l)),
             None => (String::new(), Vec::new()),
         };
 
@@ -675,6 +701,7 @@ impl IncGraph {
             endpoint_req.clone(),
             late.slew.clone(),
             self.state.node_load.iter().map(|l| l[1]).collect::<Vec<[f64; 2]>>(),
+            self.topo.ideal_ck.clone(),
         );
 
         // commit the recomputed state.
@@ -707,12 +734,21 @@ impl IncGraph {
                     v = u;
                 }
                 chain.reverse();
+                // up to an ideal clock's launch, the clock's own values (as `lane_path`), the later
+                // and slower edge's as everything here is collapsed
+                let launch = chain.iter().enumerate().find_map(|(at, i)| {
+                    let c = self.topo.ideal_ck.get(i).filter(|c| c.launches)?;
+                    Some((at, c.arr[1][0].max(c.arr[1][1]), c.slew[0].max(c.slew[1])))
+                });
                 let path = chain
                     .into_iter()
-                    .map(|i| PathNode {
-                        label: self.topo.labels[i].to_string(),
-                        arrival: arrival[i],
-                        slew: slew[i],
+                    .enumerate()
+                    .map(|(at, i)| {
+                        let (arrival, slew) = match launch {
+                            Some((to, a, s)) if at <= to => (a, s),
+                            _ => (arrival[i], slew[i]),
+                        };
+                        PathNode { label: self.topo.labels[i].to_string(), arrival, slew }
                     })
                     .collect();
                 (end_label, path)

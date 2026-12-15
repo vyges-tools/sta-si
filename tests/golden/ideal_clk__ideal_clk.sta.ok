@@ -9,7 +9,7 @@ STA report — design ideal_clk
 
   worst path to y  (slack 0.5656 ns):
       arrival     slew   node
-       0.0000   0.0200   clk
+       0.0000   0.0800   clk
        0.0000   0.0800   cb0/A
        0.0000   0.0800   cb0/Y
        0.0000   0.0800   cb1/A
@@ -23,7 +23,7 @@ STA report — design ideal_clk
   hold endpoints: 3    WHS: 0.0199 ns    THS: 0.0000 ns    [MET]
   worst hold path to y  (slack 0.0199 ns):
       arrival     slew   node
-       0.0000   0.0200   clk
+       0.0000   0.0800   clk
        0.0000   0.0800   cb0/A
        0.0000   0.0800   cb0/Y
        0.0000   0.0800   cb1/A

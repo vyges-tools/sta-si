@@ -135,6 +135,9 @@ pub fn emit_compact(design: &str, nl: &Netlist, lib: &Lib, spef: Option<&Compact
     // the timer's state at `inst/pin` on one edge, or None if it carries no such node: an
     // arc's delay to one output edge is looked up at the slew of the input edge that drives it
     // and at the load of that output edge, never at the worst lane's
+    // a register's clock-to-output arcs and checks: an ideal clock's own transition
+    let clk_slew_at =
+        |inst: &str, pin: &str, rise: bool| t.pin(&format!("{inst}/{pin}")).map(|p| t.clock_slew_edge(p, rise));
     let slew_edge_at =
         |inst: &str, pin: &str, rise: bool| t.pin(&format!("{inst}/{pin}")).map(|p| t.slew_edge(p, rise));
     let load_edge_at =
@@ -177,7 +180,12 @@ pub fn emit_compact(design: &str, nl: &Netlist, lib: &Lib, spef: Option<&Compact
                     let table = if out_rise { &arc.cell_rise } else { &arc.cell_fall };
                     match iopath_from_edge(arc, out_rise) {
                         Some(in_rise) if !table.values.is_empty() => {
-                            let islew = slew_edge_at(&inst.name, &arc.related_pin, in_rise).unwrap_or(SLEW);
+                            let islew = if arc.clk_edge.is_some() {
+                                clk_slew_at(&inst.name, &arc.related_pin, in_rise)
+                            } else {
+                                slew_edge_at(&inst.name, &arc.related_pin, in_rise)
+                            }
+                            .unwrap_or(SLEW);
                             triple(table.lookup(islew, load(out_rise)))
                         }
                         _ => "()".to_string(),
@@ -204,7 +212,7 @@ pub fn emit_compact(design: &str, nl: &Netlist, lib: &Lib, spef: Option<&Compact
                     for c in list {
                         let clk = if c.related_pin.is_empty() { &default_clk } else { &c.related_pin };
                         checks.extend(check_lines(kind, pname, clk, c, |p, rise| {
-                            slew_edge_at(&inst.name, p, rise).unwrap_or(SLEW)
+                            if p == clk { clk_slew_at(&inst.name, p, rise) } else { slew_edge_at(&inst.name, p, rise) }.unwrap_or(SLEW)
                         }));
                     }
                 }
