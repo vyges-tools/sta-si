@@ -1029,6 +1029,19 @@ struct Net {
     /// Receiver pin caps + port loads, per edge of the DRIVER's output (lane 0 rise, 1 fall):
     /// the reference loads each edge with the pins' capacitance for that edge.
     load: [[f64; 2]; 2],
+    /// A bidirectional driver's own load node (its pin's other node): the reference makes no wire
+    /// edge from a driver to its own pin (`makeWireEdgesFromPin`, `drvr_pin != load_pin`), though
+    /// that pin's capacitance still loads it.
+    own: Option<usize>,
+}
+
+/// A bidirectional pin or port as a driver of its net: its driver node, its own load node, and
+/// whether it is PASSIVE (an instance pin with no arc into it: a pad with no timing arcs). A
+/// passive driver makes no wire edges when its net has an active one (`isPassiveBidirectDrvr`).
+struct BidirDrv {
+    node: usize,
+    own: usize,
+    passive: bool,
 }
 
 /// Opaque handle to a timing-graph pin/node — an index into the committed graph. Returned
@@ -1851,6 +1864,10 @@ struct NodeKeys<'a> {
     conn_node: Vec<u32>,
     // pins only a second instance of a name has (a malformed netlist), by `inst\0pin`
     dup_pins: HashMap<String, usize>,
+    // A bidirectional pin or port has TWO nodes, as the reference's graph gives it two vertices
+    // (`makePinVertices`): a load and a driver. Each maps to the other here. The load node is the
+    // one `pin` finds; `port` finds an inout port's driver node.
+    pair: HashMap<usize, usize>,
 }
 
 impl<'a> NodeKeys<'a> {
@@ -1868,7 +1885,13 @@ impl<'a> NodeKeys<'a> {
             conn_start,
             conn_node: vec![u32::MAX; total],
             dup_pins: HashMap::new(),
+            pair: HashMap::new(),
         }
+    }
+
+    // the other node of a bidirectional pin or port
+    fn pair(&self, v: usize) -> Option<usize> {
+        self.pair.get(&v).copied()
     }
 
     fn port(&self, p: &str) -> Option<usize> {
@@ -1996,8 +2019,11 @@ fn build_report(
             driver: None,
             sinks: Vec::new(),
             load: [[0.0; 2]; 2],
+            own: None,
         });
     };
+    // each net's bidirectional drivers, in the order made (ports first, then instance pins)
+    let mut bidir: HashMap<String, Vec<BidirDrv>> = HashMap::new();
 
     // primary input ports drive a net of the same name
     let mut input_ports: Vec<(usize, String)> = Vec::new();
@@ -2019,6 +2045,25 @@ fn build_report(
             *v += job.output_load;
         }
         output_ports.push((idx, p.clone()));
+    }
+    // inout ports: a driver node, an input port's start point, and a load node, an output port's
+    // end point (the reference's two vertices; the port path between them, load to driver, is off
+    // unless `sta_bidirect_inst_paths_enabled`, so none is made).
+    for p in &nl.inouts {
+        let drv = keys.port_node(p, &mut labels, &mut is_endpoint);
+        let load = labels.push(p);
+        is_endpoint.push(true);
+        keys.pair.insert(drv, load);
+        keys.pair.insert(load, drv);
+        ensure_net(&mut nets, p);
+        let net = nets.get_mut(p).unwrap();
+        net.sinks.push(load);
+        for v in net.load.iter_mut().flatten() {
+            *v += job.output_load;
+        }
+        bidir.entry(p.clone()).or_default().push(BidirDrv { node: drv, own: load, passive: false });
+        input_ports.push((drv, p.clone()));
+        output_ports.push((load, p.clone()));
     }
     // every node so far is a port; instance pins follow (the report's tie order reads this)
     labels.mark_ports();
@@ -2107,6 +2152,20 @@ fn build_report(
                 node_th.insert(idx, t);
             }
             ensure_net(&mut nets, net);
+            // A bidirectional pin: `idx` is its load node, timed below as an input pin; its driver
+            // node is made here, once per pin (`makePinVertices`). It drives its net unless it is
+            // passive: no arc into it from a connected pin.
+            if cell.pins.get(pin).map(|p| p.direction) == Some(Dir::Inout) && keys.pair(idx).is_none() {
+                let d = labels.push_pin(&inst.name, pin);
+                is_endpoint.push(false);
+                if let Some(t) = cell.thresholds {
+                    node_th.insert(d, t);
+                }
+                keys.pair.insert(idx, d);
+                keys.pair.insert(d, idx);
+                let passive = !cell.pins[pin].arcs.iter().any(|a| inst.conns.iter().any(|(q, _)| *q == a.related_pin));
+                bidir.entry(net.clone()).or_default().push(BidirDrv { node: d, own: idx, passive });
+            }
             match cell.pins.get(pin).map(|p| p.direction) {
                 Some(Dir::Out) => {
                     nets.get_mut(net).unwrap().driver.get_or_insert(idx);
@@ -2117,7 +2176,7 @@ fn build_report(
                         const_driver[idx] = true;
                     }
                 }
-                Some(Dir::In) => {
+                Some(Dir::In | Dir::Inout) => {
                     // Miller-aware receiver load when the pin carries a CCS receiver
                     // model, else the static `capacitance`.
                     let cap = pin_load_caps(&cell.pins[pin]);
@@ -2181,6 +2240,31 @@ fn build_report(
                 }
                 _ => {}
             }
+        }
+    }
+
+    // A net's bidirectional drivers (`makeWireEdgesFromPin`): every driver makes wire edges to every
+    // load but its own pin, except a passive one on a net that has an active driver. This timer
+    // keeps ONE driver per net, so each further driver gets a copy of the net, same loads, same
+    // load capacitance (the reference's driver sees every pin's capacitance, its own included),
+    // named `net\u{1}k`.
+    // ⚠️ A copy finds no SPEF by that name: its wire is ideal. The pad-to-bump nets this serves are
+    // outside the core's extraction. The reference's `isIsolatedNet` cut (ten or more passive
+    // drivers and loads that go nowhere) is not made: it saves the reference time, not a result.
+    // An ordinary second output driver on a net (shorted outputs) is still dropped, as before.
+    for (name, list) in bidir {
+        let net = nets.get_mut(&name).unwrap();
+        let active = net.driver.is_some() || list.iter().any(|b| !b.passive);
+        let mut drivers = list.into_iter().filter(|b| !(active && b.passive));
+        if net.driver.is_none() {
+            if let Some(b) = drivers.next() {
+                net.driver = Some(b.node);
+                net.own = Some(b.own);
+            }
+        }
+        let (sinks, load) = (net.sinks.clone(), net.load);
+        for (k, b) in drivers.enumerate() {
+            nets.insert(format!("{name}\u{1}{}", k + 1), Net { driver: Some(b.node), sinks: sinks.clone(), load, own: Some(b.own) });
         }
     }
 
@@ -2375,12 +2459,18 @@ fn build_report(
         for p in nl.inputs.iter().chain(&nl.outputs).chain(&nl.inouts) {
             if let Some(v) = keys.port(p) {
                 dis_pin[v] = disables.pin(None, None, p);
+                if let Some(w) = keys.pair(v) {
+                    dis_pin[w] = dis_pin[v];
+                }
             }
         }
         for inst in &nl.insts {
             for (pin, _) in &inst.conns {
                 if let Some(v) = keys.pin(&inst.name, pin) {
                     dis_pin[v] = disables.pin(Some(&inst.name), Some(&inst.cell), pin);
+                    if let Some(w) = keys.pair(v) {
+                        dis_pin[w] = dis_pin[v];
+                    }
                 }
             }
         }
@@ -2403,10 +2493,15 @@ fn build_report(
             .map(|(p, net)| (p.as_str(), net.as_str()))
             .collect();
         for (opin, pininfo) in &cell.pins {
-            if pininfo.direction != Dir::Out || !conn.contains_key(opin.as_str()) {
+            if !matches!(pininfo.direction, Dir::Out | Dir::Inout) || !conn.contains_key(opin.as_str()) {
                 continue;
             }
             let o_idx = keys.pin(&inst.name, opin).expect("a connected pin has a node");
+            // into a bidirectional pin, a delay arc ends at its DRIVER node (`makePortInstanceEdges`:
+            // "for combinational arcs edge is to driver"); an arc from it starts at its load node,
+            // the one `pin` finds. The path from its driver node back into the cell is off unless
+            // `sta_bidirect_inst_paths_enabled`, so none is made.
+            let o_idx = if pininfo.direction == Dir::Inout { keys.pair(o_idx).expect("a bidirectional pin has a driver node") } else { o_idx };
             for arc in &pininfo.arcs {
                 if !conn.contains_key(arc.related_pin.as_str()) {
                     continue;
@@ -2667,7 +2762,7 @@ fn build_report(
         if let Some(d) = net.driver {
             let i = net_idx[name.as_str()];
             for &s in &net.sinks {
-                if s != d {
+                if s != d && Some(s) != net.own {
                     let aid = arcs.len();
                     arcs.push(ArcInfo {
                         net_idx: i,
@@ -5982,9 +6077,12 @@ fn build_report(
         let in_port: std::collections::HashSet<usize> = input_ports.iter().map(|(i, _)| *i).collect();
         let out_port: std::collections::HashSet<usize> = output_ports.iter().map(|(i, _)| *i).collect();
         let driver: std::collections::HashSet<usize> = nets.values().filter_map(|n| n.driver).collect();
-        // `pin (cell)`, or a port's `name (in)` / `name (out)`
+        let inout: std::collections::HashSet<&str> = nl.inouts.iter().map(String::as_str).collect();
+        // `pin (cell)`, or a port's `name (in)` / `name (out)` / `name (inout)`
         let desc = |u: usize| -> String {
-            if in_port.contains(&u) {
+            if inout.contains(&labels[u]) && (in_port.contains(&u) || out_port.contains(&u)) {
+                format!("{} (inout)", &labels[u])
+            } else if in_port.contains(&u) {
                 format!("{} (in)", &labels[u])
             } else if out_port.contains(&u) {
                 format!("{} (out)", &labels[u])
