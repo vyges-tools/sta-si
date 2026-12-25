@@ -470,6 +470,15 @@ impl StaJob {
                 exceptions.push(exc);
                 continue;
             }
+            // `lib:` may be repeated, one library a line; dropping all but the last one leaves
+            // cells without timing and no word about it.
+            if key == "lib" {
+                if let Some(libs) = kv.get_mut("lib") {
+                    libs.push(',');
+                    libs.push_str(v.trim());
+                    continue;
+                }
+            }
             kv.insert(key, v.trim().to_string());
         }
         let get = |k: &str| {

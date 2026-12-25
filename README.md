@@ -376,7 +376,7 @@ A job (`*.sta`) is a few `key: value` lines:
 ```text
 design:      top
 netlist:     top.v          # gate-level Verilog — or top.json from Yosys write_json
-lib:         cells.lib      # one or more, comma-separated
+lib:         cells.lib      # one or more: comma-separated, or a `lib:` line each
 spef:        top.spef       # optional parasitics -> wire load + net delay
 clock:       clk 1.0        # clock port + period (ns); repeat for multiple clocks:
 #clock:      spiclk spi_clk 4.0       # name source period (source: port or inst/pin)
