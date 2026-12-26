@@ -82,6 +82,7 @@ fn job(exceptions: Vec<Exception>) -> StaJob {
         scenarios: vec![],
         exceptions,
         async_groups: Vec::new(),
+        path_delays: Vec::new(),
         clock_groups: vec![],
         ideal_clocks: Default::default(),
         clock_waveforms: Default::default(),

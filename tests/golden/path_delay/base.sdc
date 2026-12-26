@@ -1,0 +1,8 @@
+create_clock -name a -period 2 [get_ports ca]
+create_clock -name b -period 3 -waveform {0.5 2} [get_ports cb]
+set_propagated_clock [get_clocks b]
+set_clock_uncertainty 0.05 [get_clocks b]
+set_input_delay 0.1 -clock a [get_ports din]
+set_output_delay 0.2 -clock b [get_ports y]
+set_input_transition 0.02 [all_inputs]
+set_load 0.005 [all_outputs]

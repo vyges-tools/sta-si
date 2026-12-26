@@ -30,6 +30,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
+use crate::exc::CheckEdge;
 use crate::inc::{checks_edge, HoldRec, InEdge, IncGraph, IncState, IncTopo, Lanes, Pred, SetupRec};
 use crate::job::StaJob;
 use crate::labels::{LabelIndex, Labels};
@@ -851,6 +852,24 @@ pub struct CheckPath {
     pub macro_tree: f64,
     pub required: f64,
     pub slack: f64,
+    /// The path delay the check is against, when one replaces the clock relation: its value, and
+    /// whether the capture clock counts. Every time is then from the launch clock's edge, or, where
+    /// it does not count, from the launch clock's arrival.
+    pub path_delay: Option<(f64, bool)>,
+}
+
+impl CheckPath {
+    /// The path against a path delay (`e`): its times counted from `from` on.
+    fn against(mut self, e: CheckEdge, from: f64) -> CheckPath {
+        if let CheckEdge::Delay { value, launch_clock } = e {
+            self.path_delay = Some((value, !launch_clock));
+            self.lines.iter_mut().for_each(|l| l.time -= from);
+            self.src_clock.time -= from;
+            self.arrival -= from;
+            self.required -= from;
+        }
+        self
+    }
 }
 
 /// ⛔ A cell edge BORROWS its library arc: the graph lives only while `build_report` runs, and
@@ -4792,7 +4811,25 @@ fn build_report(
     // never applied.
     let inst_of = |node: usize| instance_of(&labels[node]).to_string();
     let exc_clocks: Vec<&str> = job.clocks.iter().map(|c| c.0.as_str()).collect();
-    let exc_matchers = crate::exc::matchers(&job.exceptions, &exc_clocks);
+    let mut exc_matchers = crate::exc::matchers(&job.exceptions, &exc_clocks);
+    exc_matchers.extend(job.path_delays.iter().map(|d| crate::exc::Matcher::delay(d, &exc_clocks)));
+    if !job.path_delays.is_empty() {
+        // A path delay on a pin inside the logic cuts the path there in the reference
+        // (`Sdc::isPathDelayInternalFrom` / `To`); here a path starts at a register or an input
+        // and ends at a register or an output, so such a delay reaches nothing: said, not silent.
+        let mut ends: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        ends.extend(input_ports.iter().chain(&output_ports).map(|(i, _)| &labels[*i]));
+        ends.extend((0..n).filter(|&i| is_ck[i]).map(|i| instance_of(&labels[i])));
+        let pool: Vec<&str> = ends.iter().copied().collect();
+        for m in &exc_matchers {
+            for name in m.delay_inside(|p| ends.contains(p) || (p.contains(['*', '?']) && pool.iter().any(|e| crate::exc::named(p, e)))) {
+                vyges_events::emit(
+                    &vyges_events::Event::new("vyges-sta-si", vyges_events::Severity::Warn, format!("path delay: {name} is neither a register nor a port; not applied there"))
+                        .with_code("STA-PATH-DELAY"),
+                );
+            }
+        }
+    }
     // A path end as an exception sees it: a register by its instance and the clock reaching its
     // clock pin; a port (`port`) by its name and the clock its I/O delay is relative to here.
     struct End {
@@ -4834,14 +4871,40 @@ fn build_report(
     // How far the check (`hold`) on the path `from` -> `to` moves its capture edge, `None` when
     // a false path drops it — by the reference's exception priority, not file order.
     let exc_shift = |hold: bool, from: &End, to: &End, pl: f64, pc: f64| {
-        crate::exc::check_shift(&exc_matchers, hold, &point(from), &point(to), pl, pc)
+        crate::exc::check_edge(&exc_matchers, hold, &point(from), &point(to), pl, pc)
     };
+    // Where a path delay without the capture clock starts to count: the launch clock's arrival at
+    // the path's first clock pin on launch edge `edge` (`Search::pathClkPathArrival`), late for a
+    // setup check. An input port's path starts at its clock's edge.
+    let launch_arr = |lck: Option<usize>, edge: usize, max: bool| cap_arr(lck, lck.and_then(|c| ck_lane[c]).unwrap_or(edge), edge, usize::from(max));
+    // A check's required time before its margin, from the launch edge: the capture side
+    // (`capture`: its clock's arrival with CRPR and uncertainty) plus the relation, or the launch
+    // clock's arrival plus the path delay (`PathEndPathDelay::requiredTime`).
+    let required = |e: CheckEdge, normal: f64, capture: f64, lck: Option<usize>, edge: usize, max: bool| {
+        if e.from_launch_clock() { launch_arr(lck, edge, max) + e.relation(normal) } else { capture + e.relation(normal) }
+    };
+    // A latch's setup window is still its clock's: a path delay to a latch's data pin
+    // (`PathEndLatchCheck` with a path delay) is not modelled, and said once.
+    let latch_told = std::cell::Cell::new(false);
+    let latch_edge = |e: CheckEdge| -> CheckEdge {
+        if !e.is_delay() {
+            return e;
+        }
+        if !latch_told.replace(true) {
+            vyges_events::emit(
+                &vyges_events::Event::new("vyges-sta-si", vyges_events::Severity::Warn, "path delay to a latch: not modelled; the latch is checked against its clock".to_string())
+                    .with_code("STA-PATH-DELAY"),
+            );
+        }
+        CheckEdge::Shifted(0.0)
+    };
+    let output_delayed = |hold: bool, port: &str| exc_matchers.iter().any(|m| m.delays_output(hold, port));
     let mut excluded_setup = vec![false; n]; // false-path endpoints (skip setup)
     let mut check_arr = vec![f64::NAN; n]; // see `Timing::check_arr`
     // the reference's rule, where the job asks for it: an output with no output delay ends no path
     if job.unconstrained_outputs {
         for (idx, name) in &output_ports {
-            if !job.output_delay_declared_for(name) {
+            if !job.output_delay_declared_for(name) && !output_delayed(false, name) {
                 excluded_setup[*idx] = true;
             }
         }
@@ -4856,33 +4919,41 @@ fn build_report(
     // The relation is the launch edge to that clock edge's capture (`CycleAccting`), moved by any
     // exception; a false path, or clocks in separate groups, leave that delay unchecked. `None`
     // on a data edge no delay sets.
-    type OutCheck = [Option<(f64, String, usize, f64)>; 2];
-    let out_check = |idx: usize, from: &End, edge: usize, pl: f64, max: bool| -> OutCheck {
+    type OutCheck = [Option<(f64, String, usize, f64, CheckEdge)>; 2];
+    let out_check = |idx: usize, lck: Option<usize>, from: &End, edge: usize, pl: f64, max: bool| -> OutCheck {
         let mut best: OutCheck = [None, None];
         let name = &labels[idx];
         for d in out_delays.get(&idx).map(Vec::as_slice).unwrap_or_default() {
             let clk = d.clock.clone().unwrap_or_else(|| primary_clock.to_string());
             // clocks in separate groups: no check (a delay with no clock names none)
-            if d.clock.is_some() && is_async_named(from.clock.as_deref(), Some(&clk)) {
-                continue;
-            }
+            // (a path delay to an output needs no capture clock, so it holds between them too:
+            // `visitOutputDelayEnd1`)
+            let apart = d.clock.is_some() && is_async_named(from.clock.as_deref(), Some(&clk));
             let cl = usize::from(d.clock_fall);
             // a delay with no clock is relative to the job's primary period
             let pc = d.clock.as_deref().map_or(period, period_named);
             let to = End { name: name.to_string(), clock: Some(clk.clone()), port: true };
             let Some(shift) = exc_shift(!max, from, &to, pl, pc) else { continue };
+            // an output without a delay of its own is an end only of the paths a path delay covers
+            let bare = (!max || job.unconstrained_outputs) && !job.output_delay_declared_for(name);
+            if (apart || bare) && !shift.is_delay() {
+                continue;
+            }
             // a delay with no clock (a job file's default) keeps this timer's rule: setup from a
             // launch of the primary period itself, hold from the launch clock's
             let pl_setup = if d.clock.is_none() { period } else { pl };
             let lclk = d.clock.as_ref().and(from.clock.as_deref());
             let setup_rel = edge_relation(pl_setup, lclk, edge, pc, d.clock.as_deref(), cl).0;
             let hold_rel = edge_relation(pl, lclk, edge, pc, d.clock.as_deref(), cl).1;
-            let rel = if max { setup_rel } else { hold_rel } + shift;
+            let normal = if max { setup_rel } else { hold_rel };
+            let rel = shift.relation(normal);
+            // an output with no delay of its own has no capture clock, so no uncertainty
+            let skew = if shift.is_delay() && d.clock.is_none() { 0.0 } else { unc(Some(&clk), max) };
             for (l, slot) in best.iter_mut().enumerate() {
                 let Some(od) = d.value[usize::from(max)][l] else { continue };
-                let req = if max { rel - od - unc(Some(&clk), true) } else { rel + unc(Some(&clk), false) - od };
+                let req = required(shift, normal, if max { -skew } else { skew }, lck, edge, max) - od;
                 if slot.as_ref().is_none_or(|b| if max { req < b.0 } else { req > b.0 }) {
-                    *slot = Some((req, clk.clone(), cl, rel));
+                    *slot = Some((req, clk.clone(), cl, rel, shift));
                 }
             }
         }
@@ -5037,6 +5108,7 @@ fn build_report(
         let Some(shift) = exc_shift(false, &from_end, &to_end, pl, pc) else {
             return out;
         };
+        let shift = latch_edge(shift);
         let in_clk = lck.map_or_else(|| in_clock_at(start_port(idx, run.from), run.edge), |_| None);
         if is_async(lck, cap) || is_async_named(in_clk, to_end.clock.as_deref()) {
             return out;
@@ -5053,7 +5125,7 @@ fn build_report(
                         (Some(a), Some(b)) => crpr_credit(a, run.edge, b, cl, ce, true),
                         _ => 0.0,
                     };
-                    let rel_close = edge_relation(pl, from_end.clock.as_deref(), run.edge, pc, to_end.clock.as_deref(), ce).0 + shift;
+                    let rel_close = edge_relation(pl, from_end.clock.as_deref(), run.edge, pc, to_end.clock.as_deref(), ce).0 + shift.relation(0.0);
                     // ⛔ The setup time the SEARCH clips a latch's borrow with is not the one its check
                     // reports. The search takes the check arc's delay on the enable path's analysis
                     // (`Latches::latchSetupMargin`: the disable path's own delay-calculation point,
@@ -5203,9 +5275,9 @@ fn build_report(
         for (r, run) in runs.iter().enumerate() {
             let lck = launch_ck(*idx, run.from);
             let pl = launch_period(lck, *idx, run.from, run.edge, period);
-            let chk = out_check(*idx, &launch_end(lck, *idx, run.from, run.edge), run.edge, pl, true);
+            let chk = out_check(*idx, lck, &launch_end(lck, *idx, run.from, run.edge), run.edge, pl, true);
             for (l, c) in chk.iter().enumerate() {
-                if let Some((req, _, _, _)) = c {
+                if let Some((req, ..)) = c {
                     req_run[r][*idx][l] = *req;
                 }
             }
@@ -5296,6 +5368,7 @@ fn build_report(
             let Some(shift) = exc_shift(false, &from_end, &to_end, pl, pc) else {
                 continue;
             };
+            let shift = if latch_d.contains(idx) { latch_edge(shift) } else { shift };
             let in_clk = lck.map_or_else(|| in_clock_at(start_port(*idx, run.from), run.edge), |_| None);
             if is_async(lck, cap) || is_async_named(in_clk, to_end.clock.as_deref()) {
                 continue; // async clock groups: no setup check
@@ -5314,7 +5387,8 @@ fn build_report(
                         (Some(l), Some(c)) => crpr_credit(l, run.edge, c, cl, ce, true),
                         _ => 0.0,
                     };
-                    let base = cap_arr(cap, cl, ce, 0) - tree + edge_relation(pl, from_end.clock.as_deref(), run.edge, pc, to_end.clock.as_deref(), ce).0 + shift + crpr - unc(to_end.clock.as_deref(), true);
+                    let normal = edge_relation(pl, from_end.clock.as_deref(), run.edge, pc, to_end.clock.as_deref(), ce).0;
+                    let base = required(shift, normal, cap_arr(cap, cl, ce, 0) - tree + crpr - unc(to_end.clock.as_deref(), true), lck, run.edge, true);
                     if base < best.0 {
                         best = (base, ck_slew, ce);
                     }
@@ -5324,7 +5398,7 @@ fn build_report(
             let open_of = |c: &Constraint, via: bool, ce: usize| -> f64 {
                 let cl = usize::from(c.clk_edge == ClkEdge::Fall);
                 let cclk = to_end.clock.as_deref();
-                let rel_close = edge_relation(pl, from_end.clock.as_deref(), run.edge, pc, cclk, ce).0 + shift;
+                let rel_close = edge_relation(pl, from_end.clock.as_deref(), run.edge, pc, cclk, ce).0 + shift.relation(0.0);
                 latch_opening(cap, lck.filter(|_| !via), run.edge, cclk, pc, cl, ce, rel_close).0
             };
             let is_latch = latch_d.contains(idx);
@@ -5386,8 +5460,8 @@ fn build_report(
                                     (Some(lc), Some(cc)) => crpr_credit(lc, run.edge, cc, cl, ce, true),
                                     _ => 0.0,
                                 };
-                                let rel = edge_relation(pl_c, from_c.clock.as_deref(), run.edge, pc, to_end.clock.as_deref(), ce).0 + shift_c;
-                                let q = cap_early + rel + crpr - unc(to_end.clock.as_deref(), true) - c.eval_edge(l == 0, ck_slew, late_slew[*idx][l]);
+                                let normal = edge_relation(pl_c, from_c.clock.as_deref(), run.edge, pc, to_end.clock.as_deref(), ce).0;
+                                let q = required(shift_c, normal, cap_early + crpr - unc(to_end.clock.as_deref(), true), lck_c, run.edge, true) - c.eval_edge(l == 0, ck_slew, late_slew[*idx][l]);
                                 if best.is_none_or(|b| q - a < b.0) {
                                     best = Some((q - a, a, k));
                                 }
@@ -5895,8 +5969,8 @@ fn build_report(
                                 _ => 0.0,
                             };
                             let cap_late = cap_arr(cap, cl, ce, 1) - macro_tree(cap, cl, true, &late_slew);
-                            let hold_rel = hold_relation(idx, pl, from_end.clock.as_deref(), run.edge, pc, to_end.clock.as_deref(), ce) + shift;
-                            let base = crpr - cap_late - hold_rel - unc(to_end.clock.as_deref(), false);
+                            let hold_rel = hold_relation(idx, pl, from_end.clock.as_deref(), run.edge, pc, to_end.clock.as_deref(), ce);
+                            let base = -required(shift, hold_rel, cap_late + unc(to_end.clock.as_deref(), false) - crpr, lck, run.edge, false);
                             let sl = a + base - c.eval_edge(l == 0, ck_slew, early_slew[idx][l]);
                             if sl < slack {
                                 slack = sl;
@@ -5923,10 +5997,10 @@ fn build_report(
                     };
                     let cap_late = cap_arr(cap, cl, ce, 1);
                     let ck_slew = check_clk_slew(cap, cl, false);
-                    let hold_rel = hold_relation(idx, pl, from_end.clock.as_deref(), run.edge, pc, to_end.clock.as_deref(), ce) + shift;
+                    let hold_rel = hold_relation(idx, pl, from_end.clock.as_deref(), run.edge, pc, to_end.clock.as_deref(), ce);
                     inc_hold.push(HoldRec {
                         idx,
-                        base: crpr - cap_late - hold_rel - unc(to_end.clock.as_deref(), false),
+                        base: -required(shift, hold_rel, cap_late + unc(to_end.clock.as_deref(), false) - crpr, m_lck, run.edge, false),
                         cons: hold.to_vec(),
                         ck_slew,
                         launch_ck: m_lck,
@@ -6014,7 +6088,7 @@ fn build_report(
     // whose only endpoint is an output port says `0.2196 slack`, this timer said nothing.
     for (idx, name) in &output_ports {
         let idx = *idx;
-        if !arr_min[idx].is_finite() || !job.output_delay_declared_for(name) {
+        if !arr_min[idx].is_finite() || !(job.output_delay_declared_for(name) || output_delayed(true, name)) {
             continue; // unreached, or unconstrained
         }
         let mut slack = f64::INFINITY;
@@ -6023,10 +6097,10 @@ fn build_report(
         for (r, run) in runs.iter().enumerate() {
             let lck = launch_ck(idx, run.from_min);
             let pl = launch_period(lck, idx, run.from_min, run.edge, period);
-            let chk = out_check(idx, &launch_end(lck, idx, run.from_min, run.edge), run.edge, pl, false);
+            let chk = out_check(idx, lck, &launch_end(lck, idx, run.from_min, run.edge), run.edge, pl, false);
             let mut reached = false;
             for (l, &a) in run.early_arr[idx].iter().enumerate() {
-                let Some((req, clk, _, _)) = &chk[l] else { continue };
+                let Some((req, clk, ..)) = &chk[l] else { continue };
                 if a.is_finite() {
                     reached = true;
                     if a - req < slack {
@@ -6193,10 +6267,11 @@ fn build_report(
             let from_end = launch_end(lck, v, pred, run.edge);
             if out_port.contains(&v) {
                 // an output port, captured by the clock edge of the delay that set the slack
-                let (req, clk, cl, rel) = out_check(v, &from_end, run.edge, pl, max)[l].clone()?;
+                let (req, clk, cl, rel, shift) = out_check(v, lck, &from_end, run.edge, pl, max)[l].clone()?;
                 let (tgt_time, required, uncertainty) =
                     (launch + rel, launch + req, if max { -unc(Some(&clk), true) } else { unc(Some(&clk), false) });
-                return Some(CheckPath {
+                let from = launch + if shift.from_launch_clock() { launch_arr(lck, run.edge, max) } else { 0.0 };
+                let path = CheckPath {
                     max,
                     group: group.to_string(),
                     startpoint,
@@ -6217,7 +6292,9 @@ fn build_report(
                     margin_what: "output external delay".to_string(),
                     required,
                     slack: if max { required - arrival } else { arrival - required },
-                });
+                    path_delay: None,
+                };
+                return Some(path.against(shift, from));
             }
             // a register's check, its terms as scored: the constraint that set the slack
             let (cons, ck) = if max {
@@ -6231,7 +6308,8 @@ fn build_report(
             let pc = cap.map(clock_period_of).unwrap_or(period);
             let pl = pl_or(pc);
             let to_end = reg_end(cap, v);
-            let shift = exc_shift(!max, &from_end, &to_end, pl, pc).unwrap_or(0.0);
+            let shift = exc_shift(!max, &from_end, &to_end, pl, pc).unwrap_or(CheckEdge::Shifted(0.0));
+            let shift = if max && latch_d.contains(&v) { latch_edge(shift) } else { shift };
             // (required, capture edge, capture clock arrival, relation) of each constraint;
             // the tightest one set the slack
             // a path through a latch's D->Q carries no CRPR (see `via_latch`)
@@ -6249,16 +6327,18 @@ fn build_report(
                 if max {
                     let cap_early = cap_arr(cap, cl, ce, 0);
                     let ck_slew = check_clk_slew(cap, cl, true);
-                    let rel = edge_relation(pl, from_end.clock.as_deref(), run.edge, pc, to_end.clock.as_deref(), ce).0 + shift;
+                    let normal = edge_relation(pl, from_end.clock.as_deref(), run.edge, pc, to_end.clock.as_deref(), ce).0;
+                    let rel = shift.relation(normal);
                     let tree = macro_tree(cap, cl, false, &early_slew);
-                    let req = cap_early + rel + crpr - unc(to_end.clock.as_deref(), true) - tree - c.eval_edge(l == 0, ck_slew, late_slew[v][l]);
+                    let req = required(shift, normal, cap_early + crpr - unc(to_end.clock.as_deref(), true) - tree, lck, run.edge, true) - c.eval_edge(l == 0, ck_slew, late_slew[v][l]);
                     (req, cl, ce, cap_early, rel, crpr, tree)
                 } else {
                     let cap_late = cap_arr(cap, cl, ce, 1);
                     let ck_slew = check_clk_slew(cap, cl, false);
-                    let rel = hold_relation(v, pl, from_end.clock.as_deref(), run.edge, pc, to_end.clock.as_deref(), ce) + shift;
+                    let normal = hold_relation(v, pl, from_end.clock.as_deref(), run.edge, pc, to_end.clock.as_deref(), ce);
+                    let rel = shift.relation(normal);
                     let tree = macro_tree(cap, cl, true, &late_slew);
-                    let req = cap_late + rel + unc(to_end.clock.as_deref(), false) - crpr - tree + c.eval_edge(l == 0, ck_slew, early_slew[v][l]);
+                    let req = required(shift, normal, cap_late + unc(to_end.clock.as_deref(), false) - crpr - tree, lck, run.edge, false) + c.eval_edge(l == 0, ck_slew, early_slew[v][l]);
                     (req, cl, ce, cap_late, rel, crpr, tree)
                 }
             });
@@ -6297,6 +6377,7 @@ fn build_report(
                     margin_what: "time borrowed from endpoint".to_string(),
                     required: launch + open + borrow,
                     slack,
+                    path_delay: None,
                 });
             }
             let is_async = async_end.contains(&v);
@@ -6311,7 +6392,8 @@ fn build_report(
             } else {
                 format!("{} clocked by {}", cap.map_or("rising edge-triggered flip-flop", |c| reg_desc(c, Some(cl))), clk_name(tgt_name, ce != cl))
             };
-            Some(CheckPath {
+            let from = launch + if shift.from_launch_clock() { launch_arr(lck, run.edge, max) } else { 0.0 };
+            let path = CheckPath {
                 max,
                 group: group.to_string(),
                 startpoint,
@@ -6332,7 +6414,9 @@ fn build_report(
                 margin_what: format!("library {check} time"),
                 required: launch + req,
                 slack: if max { launch + req - arrival } else { arrival - launch - req },
-            })
+                path_delay: None,
+            };
+            Some(path.against(shift, from))
         };
         // the reference's group order, per analysis: `asynchronous`, then the clocks by name
         let ordered = |m: &BTreeMap<String, (f64, usize, usize, usize)>| -> Vec<(String, (f64, usize, usize, usize))> {

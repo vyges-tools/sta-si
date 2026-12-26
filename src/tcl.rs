@@ -439,6 +439,7 @@ fn base_job(
         scenarios: Vec::new(),
         exceptions: Vec::new(),
         async_groups: Vec::new(),
+        path_delays: Vec::new(),
         clock_groups: vec![],
         ideal_clocks: Default::default(),
         clock_waveforms: Default::default(),
@@ -659,19 +660,33 @@ fn path_end(s: &mut String, p: &crate::sta::CheckPath, fields: Fields, digits: u
     out(String::new());
     // the target clock and the required time
     let tgt = &p.tgt_clock;
-    out(c.line(&format!("clock {} ({} edge)", tgt.name, edge(tgt.rise)), None, clk_slew(tgt), Some(tgt.time), Some(tgt.time), false, None));
-    let mut t = tgt.time + p.tgt_network_delay;
-    out(c.line(ideal_prop(tgt), None, None, Some(p.tgt_network_delay), Some(t), false, None));
-    if p.uncertainty != 0.0 {
+    let mut t;
+    let clocked = p.path_delay.is_none_or(|(_, capture)| capture);
+    if let Some((value, _)) = p.path_delay {
+        // a path delay in place of the capture edge (`ReportPath::reportFull(PathEndPathDelay)`)
+        t = value;
+        out(c.line(if p.max { "max_delay" } else { "min_delay" }, None, None, Some(t), Some(t), false, None));
+        if clocked && p.tgt_network_delay != 0.0 {
+            t += p.tgt_network_delay;
+            out(c.line(ideal_prop(tgt), None, None, Some(p.tgt_network_delay), Some(t), false, None));
+        }
+    } else {
+        out(c.line(&format!("clock {} ({} edge)", tgt.name, edge(tgt.rise)), None, clk_slew(tgt), Some(tgt.time), Some(tgt.time), false, None));
+        t = tgt.time + p.tgt_network_delay;
+        out(c.line(ideal_prop(tgt), None, None, Some(p.tgt_network_delay), Some(t), false, None));
+    }
+    if clocked && p.uncertainty != 0.0 {
         t += p.uncertainty;
         out(c.line("clock uncertainty", None, None, Some(p.uncertainty), Some(t), false, None));
     }
-    t += p.crpr;
-    out(c.line("clock reconvergence pessimism", None, None, Some(p.crpr), Some(t), false, None));
-    if let Some((pin, rise)) = &p.tgt_pin {
+    if clocked && !(p.path_delay.is_some() && p.tgt_pin.is_none()) {
+        t += p.crpr;
+        out(c.line("clock reconvergence pessimism", None, None, Some(p.crpr), Some(t), false, None));
+    }
+    if let Some((pin, rise)) = p.tgt_pin.as_ref().filter(|_| p.path_delay.is_none()) {
         out(c.line(pin, None, None, None, Some(tgt.time + p.tgt_network_delay), false, Some(*rise)));
     }
-    if p.macro_tree != 0.0 {
+    if clocked && p.macro_tree != 0.0 {
         t += p.macro_tree;
         // the reference writes a hold check's increment with the opposite sign to the time's step
         // (`ReportPath::reportRequired`)

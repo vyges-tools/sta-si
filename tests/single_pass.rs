@@ -104,6 +104,7 @@ fn job(miller: f64) -> StaJob {
         scenarios: vec![],
         exceptions: vec![],
         async_groups: vec![],
+        path_delays: Vec::new(),
         clock_groups: vec![],
         ideal_clocks: Default::default(),
         clock_waveforms: Default::default(),

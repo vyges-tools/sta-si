@@ -241,6 +241,9 @@ pub struct StaJob {
     // setup and worst hold across them. The fields above are then unused.
     pub scenarios: Vec<String>,
     pub exceptions: Vec<Exception>, // false-path / multicycle timing exceptions
+    /// The SDC's `set_max_delay` / `set_min_delay`; one this timer cannot match covers nothing
+    /// (`crate::exc::unmatchable_delay`) and is reported.
+    pub path_delays: Vec<crate::sdc::PathDelayCmd>,
     /// `set_clock_groups -asynchronous` groups (clock names). Launch<->capture
     /// paths crossing two different groups are cut (setup and hold).
     pub async_groups: Vec<Vec<String>>,
@@ -561,6 +564,7 @@ impl StaJob {
                 .unwrap_or(false),
             scenarios,
             exceptions,
+            path_delays: Vec::new(),
             async_groups: Vec::new(),
             clock_groups: Vec::new(),
             ideal_clocks: Default::default(),
@@ -834,6 +838,7 @@ pub fn merge_sdc_into(sdc: &crate::sdc::Sdc, job: &mut StaJob) {
         }
         e
     }));
+    job.path_delays.extend(sdc.path_delays.iter().cloned());
     // Constants: `set_logic_*` and `set_case_analysis` in file order (the reference seeds the
     // logic values before the case values, and a case value wins on a pin that has both).
     let narrowed = |o: &crate::sdc::Objects| !o.keys.is_empty() || o.flags.iter().any(|f| !f.starts_with("-hier"));
@@ -1087,7 +1092,8 @@ pub fn not_applied_warnings(sdc: &crate::sdc::Sdc) -> Vec<String> {
 /// [`Sdc::not_applied`] nor [`Sdc::kept_not_applied`] lists it, and read here only in part or not
 /// at all. `(command, count, why)`, each kind once, when there is one:
 ///
-/// - `set_max_delay` / `set_min_delay` (`Sdc::path_delays`): no path delay is timed here;
+/// - `set_max_delay` / `set_min_delay` (`Sdc::path_delays`) with a `-through`, one edge only, or an
+///   object this timer does not match (`crate::exc::unmatchable_delay`);
 /// - `set_timing_derate` scoped to objects, a delay or check kind, clock or data paths, or an edge
 ///   (`Sdc::derates`): only a design-wide derate is applied (one with `-min` / `-max` is a kept
 ///   option, already reported);
@@ -1106,9 +1112,10 @@ pub(crate) fn modelled_not_applied(sdc: &crate::sdc::Sdc) -> Vec<(&'static str, 
             out.push((cmd, n, why));
         }
     };
-    let max = sdc.path_delays.iter().filter(|d| d.max).count();
-    add("set_max_delay", max, "read; not applied by this timer (no path delay is timed here)");
-    add("set_min_delay", sdc.path_delays.len() - max, "read; not applied by this timer (no path delay is timed here)");
+    let clocks: Vec<&str> = sdc.clocks.iter().map(|c| c.name.as_str()).collect();
+    let left = |max: bool| sdc.path_delays.iter().filter(|d| d.max == max && crate::exc::unmatchable_delay(d, &clocks).is_some()).count();
+    add("set_max_delay", left(true), "with a -through, one edge only, no number, or an object this timer does not match; not applied");
+    add("set_min_delay", left(false), "with a -through, one edge only, no number, or an object this timer does not match; not applied");
     const SCOPES: [&str; 7] = ["-cell_delay", "-net_delay", "-cell_check", "-data", "-clock", "-rise", "-fall"];
     let has = |flags: &[String], f: &str| flags.iter().any(|x| x == f);
     let scoped = sdc
@@ -1153,6 +1160,8 @@ pub const MODELLED_HERE: &[&str] = &[
     "set_data_check",
     "unset_data_check",
     "set_max_time_borrow",
+    "set_max_delay",
+    "set_min_delay",
 ];
 
 /// The SDC's ideal clocks — every clock with a source that no `set_propagated_clock` names (by
@@ -1243,7 +1252,7 @@ mod io_delay_rule {
             "create_clock -name c -period 2 [get_ports clk]
 create_clock -name d -period 3 [get_ports clk2]
              set_max_delay 1 -to [get_ports y]
-set_max_delay 1 -to [get_ports z]
+set_max_delay 1 -through [get_pins g/Y] -to [get_ports z]
 set_min_delay 0.1 -to [get_ports y]
              set_timing_derate -late 1.05
 set_timing_derate -late -cell_delay 1.1
@@ -1260,8 +1269,7 @@ set_max_capacitance 0.2 [get_ports y]
         assert_eq!(
             not_applied_warnings(&sdc),
             [
-                "`set_max_delay` (2 commands): read; not applied by this timer (no path delay is timed here)",
-                "`set_min_delay`: read; not applied by this timer (no path delay is timed here)",
+                "`set_max_delay`: with a -through, one edge only, no number, or an object this timer does not match; not applied",
                 "`set_timing_derate`: scoped (objects, a delay or check kind, clock or data, an edge); not applied by this timer, which applies a design-wide derate only",
                 "`set_clock_uncertainty`: between clocks (-from / -to); not applied by this timer, which applies the uncertainty on clocks only",
                 "`set_load`: on a net, -min only, or -wire_load; not applied by this timer, which applies a port pin load only",

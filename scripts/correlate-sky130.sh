@@ -78,7 +78,7 @@ echo "baseline: $baseline — WNS $SIGNOFF_WNS, WHS $SIGNOFF_WHS, worst $SIGNOFF
 STA_BIN="${STA_BIN:-}"
 if [ -z "$STA_BIN" ]; then
   ( cd "$here" && cargo build --release --quiet )
-  STA_BIN="$here/target/release/vyges-sta-si"
+  STA_BIN="${CARGO_TARGET_DIR:-$here/target}/release/vyges-sta-si"
 fi
 
 # ---- the job ---------------------------------------------------------------------------------

@@ -16,7 +16,7 @@
 //! ⛔ An object of a kind this timer cannot match is never quietly inert or quietly "any": the
 //! exception is REFUSED ([`refuse_unmatchable`]) so the run's constraint health reports it.
 
-use crate::sdc::{Exception, ExcKind, Objects, Sdc};
+use crate::sdc::{ExcKind, Exception, Objects, PathDelayCmd, Sdc};
 
 /// One object on an exception side, by the kind the reference reads it as.
 #[derive(Debug, Clone, PartialEq)]
@@ -49,7 +49,11 @@ pub struct PathPoint<'a> {
 /// An exception with its two sides read by kind. `None` for a side: every path.
 #[derive(Debug, Clone)]
 pub struct Matcher<'a> {
-    pub exc: &'a Exception,
+    /// The false path or multicycle it was read from; `None` for a path delay.
+    pub exc: Option<&'a Exception>,
+    kind: Kind,
+    /// Refused at load: covers nothing.
+    refused: bool,
     from: Option<Vec<Obj>>,
     to: Option<Vec<Obj>>,
     /// The checks it is written for (`-setup` / `-hold`; neither or both is both).
@@ -58,6 +62,47 @@ pub struct Matcher<'a> {
     end_clk: bool,
     /// The reference's priority for how specific the sides are (`fromThruToPriority`).
     specificity: i32,
+}
+
+/// What an exception does to the check of a path it covers.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Kind {
+    FalsePath,
+    Multicycle(f64),
+    /// `set_max_delay` / `set_min_delay`; `launch_clock`: `-ignore_clock_latency`.
+    PathDelay { value: f64, launch_clock: bool },
+}
+
+/// Where a check's required time comes from, once the exceptions are applied.
+///
+/// A path delay (`PathEndPathDelay::requiredTime`) takes the place of the launch-to-capture
+/// relation: the capture clock's latency, its uncertainty and the check's margin count as before.
+/// With `-ignore_clock_latency` the capture clock does not count at all: the delay runs from the
+/// launch clock's own arrival at the start of the path, and only the margin is taken off.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CheckEdge {
+    /// The capture edge, moved so many ns by multicycles (0 without).
+    Shifted(f64),
+    Delay { value: f64, launch_clock: bool },
+}
+
+impl CheckEdge {
+    /// The time from the launch edge to the capture edge, `normal` without an exception.
+    pub fn relation(self, normal: f64) -> f64 {
+        match self {
+            CheckEdge::Shifted(s) => normal + s,
+            CheckEdge::Delay { value, .. } => value,
+        }
+    }
+
+    pub fn is_delay(self) -> bool {
+        matches!(self, CheckEdge::Delay { .. })
+    }
+
+    /// Does the required time run from the launch clock's arrival instead of the capture clock's?
+    pub fn from_launch_clock(self) -> bool {
+        matches!(self, CheckEdge::Delay { launch_clock: true, .. })
+    }
 }
 
 /// The checks an exception is written for: `-setup` only, `-hold` only, or both.
@@ -161,10 +206,10 @@ fn objects_of(o: &Objects, clocks: &[&str], out: &mut Vec<Obj>) -> Result<(), St
 
 /// One side's objects (`flags`: the side's keys), `None` when the side names none. An exception
 /// built without its written objects (a `.sta` job's) keeps its reduced names, read as instances.
-fn side(e: &Exception, flags: &[&str], reduced: &[String], clocks: &[&str]) -> Result<Option<Vec<Obj>>, String> {
-    let written: Vec<&Objects> = e.args.iter().filter(|(k, _)| flags.contains(&k.as_str())).map(|(_, o)| o).collect();
+fn side(args: &[(String, Objects)], flags: &[&str], reduced: &[String], clocks: &[&str]) -> Result<Option<Vec<Obj>>, String> {
+    let written: Vec<&Objects> = args.iter().filter(|(k, _)| flags.contains(&k.as_str())).map(|(_, o)| o).collect();
     if written.is_empty() {
-        if !e.args.is_empty() || reduced.is_empty() || reduced.iter().any(|n| n == "*") {
+        if !args.is_empty() || reduced.is_empty() || reduced.iter().any(|n| n == "*") {
             return Ok(None);
         }
         return Ok(Some(reduced.iter().map(|n| Obj::Inst(n.clone())).collect()));
@@ -179,7 +224,22 @@ fn side(e: &Exception, flags: &[&str], reduced: &[String], clocks: &[&str]) -> R
 /// Why this timer cannot match exception `e`, when it cannot — an object of a kind it does not
 /// match (a net, a library cell, a register set selected by clock).
 pub fn unmatchable(e: &Exception, clocks: &[&str]) -> Option<String> {
-    side(e, &FROM_FLAGS, &e.from, clocks).and(side(e, &TO_FLAGS, &e.to, clocks)).err()
+    side(&e.args, &FROM_FLAGS, &e.from, clocks).and(side(&e.args, &TO_FLAGS, &e.to, clocks)).err()
+}
+
+/// Why this timer cannot apply the path delay `d`, when it cannot: a value that is no number, a
+/// `-through`, one data edge only, an object of a kind it does not match.
+pub fn unmatchable_delay(d: &PathDelayCmd, clocks: &[&str]) -> Option<String> {
+    if !d.value.is_finite() {
+        return Some("its value is not a number".to_string());
+    }
+    if let Some((k, _)) = d.objects.iter().find(|(k, _)| k != "-from" && k != "-to") {
+        return Some(format!("{k} is not matched by this timer"));
+    }
+    if let Some(f) = d.flags.iter().find(|f| matches!(f.as_str(), "-rise" | "-fall" | "-probe")) {
+        return Some(format!("{f} is not applied by this timer"));
+    }
+    side(&d.objects, &FROM_FLAGS, &[], clocks).and(side(&d.objects, &TO_FLAGS, &[], clocks)).err()
 }
 
 /// Refuse, on the reader's own model, every exception this timer cannot match — so the health
@@ -197,7 +257,7 @@ impl<'a> Matcher<'a> {
     /// Read `e`'s sides by kind against the design's clock names. An exception that cannot be
     /// read is one that matches nothing (it is refused at load, see [`refuse_unmatchable`]).
     pub fn new(e: &'a Exception, clocks: &[&str]) -> Matcher<'a> {
-        let (from, to) = match (side(e, &FROM_FLAGS, &e.from, clocks), side(e, &TO_FLAGS, &e.to, clocks)) {
+        let (from, to) = match (side(&e.args, &FROM_FLAGS, &e.from, clocks), side(&e.args, &TO_FLAGS, &e.to, clocks)) {
             (Ok(from), Ok(to)) => (from, to),
             _ => (Some(Vec::new()), Some(Vec::new())),
         };
@@ -212,14 +272,48 @@ impl<'a> Matcher<'a> {
             _ => MinMax::All,
         };
         let end_clk = if e.flags.is_empty() { !e.start } else { !(has("-start") || (min_max == MinMax::Min && !has("-end"))) };
-        let objs = |s: &Option<Vec<Obj>>, clock: bool| s.as_ref().is_some_and(|v| v.iter().any(|o| matches!(o, Obj::Clock(_)) == clock));
-        let mut specificity = 0;
-        for (on, bit) in [(objs(&from, false), 6), (objs(&to, false), 5), (objs(&from, true), 3), (objs(&to, true), 2)] {
-            if on {
-                specificity |= 1 << bit;
-            }
+        let specificity = specificity(&from, &to);
+        let kind = match e.kind {
+            ExcKind::FalsePath => Kind::FalsePath,
+            ExcKind::Multicycle(n) => Kind::Multicycle(n as f64),
+        };
+        Matcher { exc: Some(e), kind, refused: e.refused.is_some(), from, to, min_max, end_clk, specificity }
+    }
+
+    /// Read a path delay the same way; one this timer cannot apply covers nothing.
+    pub fn delay(d: &PathDelayCmd, clocks: &[&str]) -> Matcher<'a> {
+        let refused = unmatchable_delay(d, clocks).is_some();
+        let read = |flags: &[&str]| side(&d.objects, flags, &[], clocks).unwrap_or(Some(Vec::new()));
+        let (from, to) = (read(&FROM_FLAGS), read(&TO_FLAGS));
+        let specificity = specificity(&from, &to);
+        let kind = Kind::PathDelay { value: d.value, launch_clock: d.flags.iter().any(|f| f == "-ignore_clock_latency") };
+        Matcher { exc: None, kind, refused, from, to, min_max: if d.max { MinMax::Max } else { MinMax::Min }, end_clk: true, specificity }
+    }
+
+    /// A path delay whose end is the output port `port` by name: it constrains the port without an
+    /// output delay (`VisitPathEnds`, `pathDelayTo`).
+    pub fn delays_output(&self, hold: bool, port: &str) -> bool {
+        matches!(self.kind, Kind::PathDelay { .. })
+            && !self.refused
+            && self.matches_check(hold, false)
+            && self.to.as_ref().is_none_or(|to| to.iter().any(|o| match o {
+                Obj::Inst(n) => named(n, port),
+                Obj::Outputs => true,
+                _ => false,
+            }))
+    }
+
+    /// The names of a path delay's instances and ports that are neither a register nor a port
+    /// (`known`): pins inside the logic, where the reference cuts the path and this timer does not.
+    pub fn delay_inside(&self, known: impl Fn(&str) -> bool) -> Vec<&str> {
+        if !matches!(self.kind, Kind::PathDelay { .. }) || self.refused {
+            return Vec::new();
         }
-        Matcher { exc: e, from, to, min_max, end_clk, specificity }
+        let named = self.from.iter().chain(&self.to).flatten().filter_map(|o| match o {
+            Obj::Inst(n) => Some(n.as_str()),
+            _ => None,
+        });
+        named.filter(|n| !known(n)).collect()
     }
 
     /// Is it written for the check `hold`? `exactly`: a multicycle written for setup only does
@@ -231,19 +325,20 @@ impl<'a> Matcher<'a> {
             MinMax::Max => !hold,
             MinMax::Min => hold,
         };
-        match self.exc.kind {
-            ExcKind::FalsePath => written,
-            ExcKind::Multicycle(_) => written || (!exactly && hold),
+        match self.kind {
+            Kind::FalsePath | Kind::PathDelay { .. } => written,
+            Kind::Multicycle(_) => written || (!exactly && hold),
         }
     }
 
     /// The reference's priority of the exception for the check (`hold`): its type (a false path
-    /// over a multicycle), how specific its sides are, and for a multicycle whether it was
+    /// over a path delay over a multicycle), how specific its sides are, and for a multicycle whether it was
     /// written for this check alone (+2), for both (+1) or for the other one (+0).
     fn priority(&self, hold: bool) -> i32 {
-        match self.exc.kind {
-            ExcKind::FalsePath => 4000 + self.specificity,
-            ExcKind::Multicycle(_) => {
+        match self.kind {
+            Kind::FalsePath => 4000 + self.specificity,
+            Kind::PathDelay { .. } => 3000 + self.specificity,
+            Kind::Multicycle(_) => {
                 let mm = match (self.min_max, hold) {
                     (MinMax::All, _) => 1,
                     (MinMax::Max, false) | (MinMax::Min, true) => 2,
@@ -257,17 +352,22 @@ impl<'a> Matcher<'a> {
     /// The multiplier for the check (`hold`): a multicycle written for both checks counts 0 on
     /// the hold side (`MultiCyclePath::pathMultiplier`).
     fn multiplier(&self, hold: bool) -> f64 {
-        match self.exc.kind {
-            ExcKind::Multicycle(n) if !(hold && self.min_max == MinMax::All) => n as f64,
-            ExcKind::Multicycle(_) => 0.0,
-            ExcKind::FalsePath => 0.0,
+        match self.kind {
+            Kind::Multicycle(n) if !(hold && self.min_max == MinMax::All) => n,
+            _ => 0.0,
         }
     }
 
     /// Does this exception cover the path from `from` to `to`? Never, when it is refused.
     pub fn covers(&self, from: &PathPoint, to: &PathPoint) -> bool {
-        self.exc.refused.is_none() && side_matches(&self.from, from, true) && side_matches(&self.to, to, false)
+        !self.refused && side_matches(&self.from, from, true) && side_matches(&self.to, to, false)
     }
+}
+
+/// The reference's priority for how specific the sides are (`fromThruToPriority`).
+fn specificity(from: &Option<Vec<Obj>>, to: &Option<Vec<Obj>>) -> i32 {
+    let objs = |s: &Option<Vec<Obj>>, clock: bool| s.as_ref().is_some_and(|v| v.iter().any(|o| matches!(o, Obj::Clock(_)) == clock));
+    [(objs(from, false), 6), (objs(to, false), 5), (objs(from, true), 3), (objs(to, true), 2)].iter().map(|&(on, bit)| i32::from(on) << bit).sum()
 }
 
 /// Does one side cover point `p`? `start`: the from side (an input port), else the to side.
@@ -293,11 +393,13 @@ pub fn matchers<'a>(excs: &'a [Exception], clocks: &[&str]) -> Vec<Matcher<'a>> 
 fn best<'m, 'a>(ms: &'m [Matcher<'a>], hold: bool, exactly: bool, mcp_only: bool, from: &PathPoint, to: &PathPoint) -> Option<&'m Matcher<'a>> {
     let mut hi: Option<&Matcher> = None;
     for m in ms.iter().filter(|m| m.matches_check(hold, exactly) && m.covers(from, to)) {
-        if mcp_only && m.exc.kind == ExcKind::FalsePath {
+        if mcp_only && !matches!(m.kind, Kind::Multicycle(_)) {
             continue;
         }
-        let tighter = |a: &Matcher, b: &Matcher| match (&a.exc.kind, &b.exc.kind) {
-            (ExcKind::Multicycle(x), ExcKind::Multicycle(y)) => x < y,
+        let tighter = |a: &Matcher, b: &Matcher| match (a.kind, b.kind) {
+            (Kind::Multicycle(x), Kind::Multicycle(y)) => x < y,
+            // the smaller of two largest delays, the larger of two smallest
+            (Kind::PathDelay { value: x, .. }, Kind::PathDelay { value: y, .. }) => if hold { x > y } else { x < y },
             _ => false,
         };
         let take = match hi {
@@ -313,36 +415,38 @@ fn best<'m, 'a>(ms: &'m [Matcher<'a>], hold: bool, exactly: bool, mcp_only: bool
 
 /// The exception the reference applies to the check (`hold`) on the path `from` -> `to`.
 pub fn find<'a>(ms: &[Matcher<'a>], hold: bool, from: &PathPoint, to: &PathPoint) -> Option<&'a Exception> {
-    best(ms, hold, false, false, from, to).map(|m| m.exc)
+    best(ms, hold, false, false, from, to).and_then(|m| m.exc)
 }
 
-/// How far a check's capture edge moves, in ns, for the path `from` -> `to` (`pl` / `pc` the
+/// Where a check's capture edge is, for the path `from` -> `to` (`pl` / `pc` the
 /// launch and capture clock periods); `None` when a false path drops the check.
 ///
 /// Setup (`PathEnd::checkSetupMcpAdjustment`): `(N - 1)` cycles of the end (or `-start`) clock.
 /// Hold (`checkMcpAdjustment`, `findHoldMcps`): the setup multicycle moves the hold edge with it
 /// and a hold multicycle moves it back — `(Nsetup - 1) * Tsetup - Nhold * Thold`, either term
 /// absent when no such multicycle covers the path.
-pub fn check_shift(ms: &[Matcher], hold: bool, from: &PathPoint, to: &PathPoint, pl: f64, pc: f64) -> Option<f64> {
-    let Some(m) = best(ms, hold, false, false, from, to) else { return Some(0.0) };
-    if m.exc.kind == ExcKind::FalsePath {
-        return None;
+pub fn check_edge(ms: &[Matcher], hold: bool, from: &PathPoint, to: &PathPoint, pl: f64, pc: f64) -> Option<CheckEdge> {
+    let Some(m) = best(ms, hold, false, false, from, to) else { return Some(CheckEdge::Shifted(0.0)) };
+    match m.kind {
+        Kind::FalsePath => return None,
+        Kind::PathDelay { value, launch_clock } => return Some(CheckEdge::Delay { value, launch_clock }),
+        Kind::Multicycle(_) => {}
     }
     let period = |m: &Matcher| if m.end_clk { pc } else { pl };
     if !hold {
-        return Some((m.multiplier(false) - 1.0) * period(m));
+        return Some(CheckEdge::Shifted((m.multiplier(false) - 1.0) * period(m)));
     }
     let (setup, hold_mcp) = if m.min_max != MinMax::Max {
         (best(ms, false, true, true, from, to), Some(m))
     } else {
         (Some(m), best(ms, true, true, true, from, to))
     };
-    Some(match (setup, hold_mcp) {
+    Some(CheckEdge::Shifted(match (setup, hold_mcp) {
         (Some(s), Some(h)) => (s.multiplier(false) - 1.0) * period(s) - h.multiplier(true) * period(h),
         (None, Some(h)) => -h.multiplier(true) * period(h),
         (Some(s), None) => (s.multiplier(false) - 1.0) * period(s),
         (None, None) => 0.0,
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -356,6 +460,9 @@ mod tests {
         s
     }
     const CLOCKS: [&str; 2] = ["a", "b"];
+    fn check_shift(ms: &[Matcher], hold: bool, from: &PathPoint, to: &PathPoint, pl: f64, pc: f64) -> Option<f64> {
+        check_edge(ms, hold, from, to, pl, pc).map(|e| e.relation(0.0))
+    }
     fn reg<'a>(name: &'a str, clock: &'a str) -> PathPoint<'a> {
         PathPoint { name, clock: Some(clock), port: false }
     }
@@ -449,5 +556,34 @@ mod tests {
         assert!(std::ptr::eq(find(&ms, false, &din, &reg("r1", "a")).unwrap(), &s.exceptions[0]));
         assert!(std::ptr::eq(find(&ms, false, &reg("r3", "a"), &dout).unwrap(), &s.exceptions[1]));
         assert!(find(&ms, false, &reg("r1", "a"), &reg("r2", "b")).is_none());
+    }
+
+    /// Reference rules (`pathDelayPriority` 3000 between a false path's 4000 and a multicycle's
+    /// 2000; `PathDelay::tighterThan`; `PathDelay` is for its own check only): a largest delay beats
+    /// a multicycle however specific, loses to any false path, the smaller of two alike wins, and
+    /// the hold check does not see it.
+    #[test]
+    fn a_path_delay_ranks_between_a_false_path_and_a_multicycle() {
+        let s = parse("set_multicycle_path 2 -from [get_cells r1] -to [get_cells r2]\nset_max_delay 0.7 -from [get_clocks a] -to [get_clocks b]\nset_max_delay -ignore_clock_latency 0.5 -from [get_clocks a] -to [get_clocks b]\nset_min_delay 0.1 -to [get_cells r2]\n");
+        let mut ms = matchers(&s.exceptions, &CLOCKS);
+        ms.extend(s.path_delays.iter().map(|d| Matcher::delay(d, &CLOCKS)));
+        let (f, t) = (reg("r1", "a"), reg("r2", "b"));
+        assert_eq!(check_edge(&ms, false, &f, &t, 1.0, 1.0), Some(CheckEdge::Delay { value: 0.5, launch_clock: true }));
+        assert_eq!(check_edge(&ms, true, &f, &t, 1.0, 1.0), Some(CheckEdge::Delay { value: 0.1, launch_clock: false }));
+        assert_eq!(check_edge(&ms, false, &t, &f, 1.0, 1.0), Some(CheckEdge::Shifted(0.0)));
+        let cut = parse("set_false_path -from [get_clocks a]\n");
+        ms.extend(matchers(&cut.exceptions, &CLOCKS));
+        assert_eq!(check_edge(&ms, false, &f, &t, 1.0, 1.0), None);
+    }
+
+    /// What this timer cannot apply is refused, and then covers nothing.
+    #[test]
+    fn a_path_delay_not_matched_is_refused() {
+        let s = parse("set_max_delay 1 -through [get_pins g1/Y]\nset_max_delay 1 -rise_from [get_clocks a]\nset_max_delay 1 -to [get_nets n]\nset_max_delay 1 -to [get_ports y]\n");
+        assert_eq!(s.path_delays.iter().map(|d| unmatchable_delay(d, &CLOCKS).is_some()).collect::<Vec<_>>(), [true, true, true, false]);
+        let m = Matcher::delay(&s.path_delays[0], &CLOCKS);
+        assert!(!m.covers(&reg("r1", "a"), &reg("r2", "b")));
+        let y = Matcher::delay(&s.path_delays[3], &CLOCKS);
+        assert!(y.delays_output(false, "y") && !y.delays_output(true, "y") && !y.delays_output(false, "z"));
     }
 }

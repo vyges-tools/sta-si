@@ -425,19 +425,20 @@ Supported SDC (a Tcl-subset reader — `set var`, `$var`, `[get_ports …]`,
 | `set_input_transition` / `set_load` | boundary slew / load |
 | `set_timing_derate -late | -early` | flat OCV derate |
 | `set_false_path` / `set_multicycle_path` | timing exceptions (`-from`/`-to`, pin → instance) |
+| `set_max_delay` / `set_min_delay` | a path delay in place of the clock relation (`-from`/`-to` clocks, registers, ports; `-ignore_clock_latency`), between a false path and a multicycle in rank; an output it names needs no output delay. Clocks in separate groups stay unchecked at a register. A delay on a pin inside the logic, or to a latch, is not applied and is a warning |
 | `set_case_analysis` / `set_logic_zero` / `set_logic_one` | constants, propagated through combinational logic with netlist ties and tie cells: a held pin carries no arrival, a deselected input's arc is cut, a held input narrows the other arcs' sense, `rising` / `falling` pass one edge |
 | `set_disable_timing` / `unset_disable_timing` | arcs and pins taken out of timing, by the kind of object named (cell arcs `-from`/`-to`, an instance, a pin, a port); later commands in file order take earlier ones back |
 | `set_data_check` / `unset_data_check` | a setup or hold check between two data pins (`-from`/`-to`, the edge forms, `-setup`/`-hold`); a later command overwrites, `unset` removes |
 
-Anything not modelled (`set_max_fanout`, `set_max_delay`, …) is **never
+Anything not modelled (`set_max_fanout`, `set_max_capacitance`, …) is **never
 silently dropped** — `run -v` lists every ignored command so you know exactly
 what was and wasn't applied. Every command that can move a slack and is not applied (refused,
 not modelled, or kept for a consumer, as a clock sense or `group_path` is) is a warning on
 every run, once per kind with its count (`STA-SDC-NOT-APPLIED`), for example
 `` sdc: `set_sense` (2 commands): kept and written back; not applied by this timer``. So is
-what the SDC reader models and this timer does not apply: `set_max_delay` / `set_min_delay`
-(`` sdc: `set_max_delay` (2 commands): read; not applied by this timer (no path delay is timed
-here)``), a `set_timing_derate` scoped to objects, a delay kind or an edge, a
+what the SDC reader models and this timer does not apply: some `set_max_delay` / `set_min_delay`
+(`` sdc: `set_max_delay` (2 commands): with a -through, one edge only, no number, or an
+object this timer does not match; not applied``), a `set_timing_derate` scoped to objects, a delay kind or an edge, a
 `set_clock_uncertainty` between clocks, a `set_load` on a net, and the design-rule limits.
 
 For **MCMM**, a job instead lists scenario files and the engine reports the worst

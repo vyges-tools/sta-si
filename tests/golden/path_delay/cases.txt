@@ -1,0 +1,43 @@
+== async
+set_max_delay -ignore_clock_latency 0.6 -from [get_clocks a] -to [get_clocks b]
+set_clock_groups -asynchronous -group {a} -group {b}
+== asyncout
+set_max_delay 0.6 -from [get_clocks a] -to [get_clocks b]
+set_output_delay 0.1 -clock b [get_ports z]
+set_clock_groups -asynchronous -group {a} -group {b}
+== fp
+set_max_delay 0.6 -from [get_clocks a] -to [get_clocks b]
+set_false_path -from [get_clocks a] -to [get_clocks b]
+== inp
+set_max_delay 0.5 -from [get_ports din]
+== inpi
+set_max_delay -ignore_clock_latency 0.5 -from [get_ports din]
+set_min_delay -ignore_clock_latency 0.05 -from [get_ports din]
+== maxcc
+set_max_delay 0.6 -from [get_clocks a] -to [get_clocks b]
+== maxcci
+set_max_delay -ignore_clock_latency 0.6 -from [get_clocks a] -to [get_clocks b]
+== mcp
+set_max_delay 0.6 -from [get_clocks a] -to [get_clocks b]
+set_multicycle_path 3 -to [get_cells r2]
+== mincc
+set_min_delay 0.3 -from [get_clocks a] -to [get_clocks b]
+== mincci
+set_min_delay -ignore_clock_latency 0.3 -from [get_clocks a] -to [get_clocks b]
+== none
+== outy
+set_max_delay 0.9 -to [get_ports y]
+set_min_delay 0.1 -to [get_ports y]
+== outyi
+set_max_delay -ignore_clock_latency 0.9 -to [get_ports y]
+== outz
+set_max_delay 0.7 -to [get_ports z]
+== self
+set_max_delay 0.4 -to [get_pins r3/D]
+== selfi
+set_max_delay -ignore_clock_latency 0.4 -from [get_cells r2] -to [get_cells r3]
+set_min_delay -ignore_clock_latency 0.1 -from [get_cells r2]
+== two
+set_max_delay 0.6 -from [get_clocks a] -to [get_clocks b]
+set_max_delay 0.5 -from [get_clocks a] -to [get_clocks b]
+set_max_delay 0.9 -to [get_clocks b]
