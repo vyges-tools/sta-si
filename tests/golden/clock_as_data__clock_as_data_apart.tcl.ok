@@ -1,0 +1,64 @@
+$ vyges-sta-si tcl examples/clock_as_data/clock_as_data_apart.tcl
+exit: 0
+--- stdout ---
+Startpoint: a (rising edge-triggered flip-flop clocked by fast)
+Endpoint: b (rising edge-triggered flip-flop clocked by fast)
+Path Group: fast
+Path Type: max
+
+    Delay      Time   Description
+-------------------------------------------------------------
+   0.0000    0.0000   clock fast (rise edge)
+   0.0000    0.0000   clock network delay (ideal)
+   0.0000    0.0000 ^ a/CK (DFF)
+   0.1000    0.1000 ^ a/Q (DFF)
+   0.0000    0.1000 ^ b/D (DFF)
+             0.1000   data arrival time
+
+   1.5000    1.5000   clock fast (rise edge)
+   0.0000    1.5000   clock network delay (ideal)
+   0.0000    1.5000   clock reconvergence pessimism
+             1.5000 ^ b/CK (DFF)
+  -0.0500    1.4500   library setup time
+             1.4500   data required time
+-------------------------------------------------------------
+             1.4500   data required time
+            -0.1000   data arrival time
+-------------------------------------------------------------
+             1.3500   slack (MET)
+
+
+Startpoint: a (rising edge-triggered flip-flop clocked by fast)
+Endpoint: b (rising edge-triggered flip-flop clocked by fast)
+Path Group: fast
+Path Type: min
+
+    Delay      Time   Description
+-------------------------------------------------------------
+   0.0000    0.0000   clock fast (rise edge)
+   0.0000    0.0000   clock network delay (ideal)
+   0.0000    0.0000 ^ a/CK (DFF)
+   0.1000    0.1000 ^ a/Q (DFF)
+   0.0000    0.1000 ^ b/D (DFF)
+             0.1000   data arrival time
+
+   0.0000    0.0000   clock fast (rise edge)
+   0.0000    0.0000   clock network delay (ideal)
+   0.0000    0.0000   clock reconvergence pessimism
+             0.0000 ^ b/CK (DFF)
+   0.0100    0.0100   library hold time
+             0.0100   data required time
+-------------------------------------------------------------
+             0.0100   data required time
+            -0.1000   data arrival time
+-------------------------------------------------------------
+             0.0900   slack (MET)
+
+
+--- stderr ---
+note: 1 timing command(s) outside the supported subset, ignored: report_checks -to (the worst path of each group is reported)
+      (experimental adapter — see docs/tcl-adapter.md)
+{"schema":"vyges-events/1.0","ts_ms":<TS>,"tool":"vyges-sta-si","severity":"info","code":"STA-NETLIST","raw_msg":"netlist: 3 instance(s) of 1 master(s); 3 timed, 0 physical-only","objects":["clock:slow_clk"]}
+{"schema":"vyges-events/1.0","ts_ms":<TS>,"tool":"vyges-sta-si","severity":"info","code":"STA-LIBERTY","raw_msg":"liberty: 1 cell(s) loaded, 1 used by the design","objects":["clock:slow_clk"]}
+{"schema":"vyges-events/1.0","ts_ms":<TS>,"tool":"vyges-sta-si","severity":"warn","code":"STA-UNCONSTRAINED-INPUT","raw_msg":"1 input port(s) have no declared arrival and start no timed path (d). Add set_input_delay to time them.","objects":["port:d"]}
+{"schema":"vyges-events/1.0","ts_ms":<TS>,"tool":"vyges-sta-si","severity":"info","code":"STA-DONE","raw_msg":"sta complete: WNS 1.3500 ns, TNS 0.0000 ns, WHS 0.0900 ns — 0 violation(s)"}

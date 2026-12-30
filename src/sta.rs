@@ -3140,6 +3140,9 @@ fn build_report(
     };
     // A register reached by the clock's fall launches on the fall (see `fall_launch`).
     let fall_launch = fall_launch || ck_lane_list.iter().any(|&(i, l)| l.is_some_and(|l| edge_bits(Some(i), l) & 2 != 0));
+    // A clock that arrives as DATA at a register's checked pin launches on both of its edges: its
+    // falling transition left at the fall, not at the rise (`Search::seedClkArrival` tags each).
+    let fall_launch = fall_launch || flop_d.iter().chain(&flop_hold).any(|(i, _, _)| src_mask[*i].iter().any(|m| m & 2 != 0));
     // IDEAL clock networks (an SDC clock with no `set_propagated_clock`): every pin the clock
     // reaches from its source, with the clock's transition and the source it came from.
     //
@@ -4567,7 +4570,7 @@ fn build_report(
     // the main pass cannot see: there the falling edge leaves at half a period, so its
     // arrival is that much later than a delay measured from the launch edge. On a block
     // with a forwarded clock this is routinely the critical path.
-    let (clk_arr, clk_slew, clk_from, _clk_ord, _, _, _) = if have_clock_launch {
+    let (mut clk_arr, clk_slew, clk_from, _clk_ord, _, _, _) = if have_clock_launch {
         relax(&arc_d, &arc_s, true, &seed_clk, true, None, None, None)
     } else {
         (
@@ -4580,6 +4583,12 @@ fn build_report(
             Vec::new(),
         )
     };
+
+    // A register's checked pin that a clock reaches as data is not such an end: the runs per launching
+    // edge hold it, each edge with its own relation to the capture.
+    for (i, _, _) in &flop_d {
+        clk_arr[*i] = f64::NEG_INFINITY;
+    }
 
     drop(stage_arrivals);
     let _stage_path_ends = crate::debug::stage("findPathEnds");
@@ -4853,8 +4862,14 @@ fn build_report(
         }
         is_in_port[v].then_some(v)
     };
-    // the clock an input port's delays on launching edge `edge` are relative to, if one is named
-    let in_clock_at = |port: Option<usize>, edge: usize| -> Option<&str> { port.and_then(|p| in_clock.get(&p)?[edge].as_deref()) };
+    // the clock an input port's delays on launching edge `edge` are relative to, if one is named;
+    // a port that is itself a clock's source launches what it sends as data on that clock, so
+    // clock groups, exceptions and the clock's own period apply to it (the reference's path from
+    // it is the clock's)
+    let in_clock_at = |port: Option<usize>, edge: usize| -> Option<&str> {
+        let p = port?;
+        clock_name_node.get(&p).copied().or_else(|| in_clock.get(&p)?[edge].as_deref())
+    };
     // the launch period of the path from an input port on edge `edge`: its delay's clock's
     let in_period = |endpoint: usize, pred: &[Option<usize>], edge: usize| in_clock_at(start_port(endpoint, pred), edge).map(period_named);
     let launch_end = |lck: Option<usize>, endpoint: usize, pred: &[Option<usize>], edge: usize| match lck {
