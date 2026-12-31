@@ -225,3 +225,48 @@ fn async_clock_groups_apply_to_a_hierarchically_named_clock_source() {
         "exactly one endpoint leaves the setup analysis"
     );
 }
+
+// A CLOCK THAT STARTS ON AN INNER PIN: an oscillator made of gates, or a divider whose own clock is
+// not declared. Rule: the reference adds a clock's arrival at every pin a clock is defined on,
+// after whatever its fanin brings (`ArrivalVisitor::visit`, `seedArrivals`), port or not. Here
+// only ports had one: the registers behind the pin counted as clocked, no path was timed, and the
+// run said 0 violations.
+fn inner(driver: &str) -> String {
+    format!(
+        "module mc ( clk1, din, dout ); input clk1, din; output dout; wire c, q1, n1;\n\
+         {driver}\n\
+         DFF r1 ( .CK(c), .D(din), .Q(q1) );\n\
+         INV g1 ( .A(q1), .Y(n1) );\n\
+         DFF r2 ( .CK(c), .D(n1), .Q(dout) );\n\
+         endmodule"
+    )
+}
+
+#[test]
+fn a_clock_on_an_inner_pin_starts_there() {
+    // the same two registers, their clock from a port: what the answer has to be
+    let port = NL.replace("clk2", "clk1").replace("clk1, clk1", "clk1");
+    let want = analyze_inputs(&port, LIB, &job(vec![ck("clk1", 1.0)])).unwrap();
+    assert!(want.wns.is_finite());
+    for (driver, pin) in [("INV osc ( .A(clk1), .Y(c) );", "osc/Y"), ("DFF div ( .CK(clk1), .D(din), .Q(c) );", "div/Q")] {
+        let got = analyze_inputs(&inner(driver), LIB, &job(vec![("c".into(), pin.into(), 1.0)])).unwrap();
+        assert_eq!(got.worst_endpoint, "r2/D", "{pin}");
+        // both clock pins sit on one net: its delay takes part on both sides
+        assert!((got.wns - want.wns).abs() < 0.02, "{pin}: wns {} against {}", got.wns, want.wns);
+        assert!((got.whs - want.whs).abs() < 0.02 || !want.whs.is_finite(), "{pin}: whs {} against {}", got.whs, want.whs);
+    }
+}
+
+#[test]
+fn a_clock_starts_on_a_pin_whose_arcs_are_all_cut() {
+    // a ring closed over its own registers is cut at the gate that drives it, where the clock starts
+    let mut j = job(vec![("c".into(), "osc/Y".into(), 1.0)]);
+    let nl = inner("INV osc ( .A(clk1), .Y(c) );");
+    let want = analyze_inputs(&nl, LIB, &j).unwrap();
+    let s = vyges_sta_si::sdc::Sdc::parse("set_disable_timing -from A -to Y [get_cells osc]").unwrap();
+    j.disabled_timing = s.disabled_timing;
+    assert!(!j.disabled_timing.is_empty());
+    let got = analyze_inputs(&nl, LIB, &j).unwrap();
+    assert!(want.wns.is_finite() && got.wns.is_finite());
+    assert_eq!(got.worst_endpoint, "r2/D");
+}

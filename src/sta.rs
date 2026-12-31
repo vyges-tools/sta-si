@@ -2820,14 +2820,25 @@ fn build_report(
         }
     }
     let n_arcs = arcs.len();
+    // The pins inside the design a clock is defined on. The reference adds that clock's arrival
+    // after what the pin's fanin brings (`ArrivalVisitor::visit` calls `seedArrivals` last), so
+    // the clock is there with no clock behind the pin, or with every arc into it cut. Here an
+    // arrival is one value a transition, not one a clock: where the fanin brings one (a generated
+    // clock behind its master's registers) that one stays, as it was.
+    let inner_clk: std::collections::HashSet<usize> = job
+        .clocks
+        .iter()
+        .filter_map(|(_, src, _)| split_inst_pin(src).and_then(|(inst, pin)| keys.pin(inst, pin)))
+        .collect();
     // A node the constants hold, or whose every in-arc they cut, is untimed exactly as a tie
     // cell's output is: no seed, so nothing reaches its fanout.
     if const_driver.len() < n {
         const_driver.resize(n, false);
     }
     for v in 0..n {
-        // A node whose every in-arc a disable removed is untimed the same way.
-        if held[v] || (indeg[v] == 0 && (sim_cut[v] > 0 || dis_cut[v] > 0)) {
+        // A node whose every in-arc a disable removed is untimed the same way, unless a clock is
+        // defined on it: that starts there whatever comes in (see `inner_clk`).
+        if held[v] || (indeg[v] == 0 && (sim_cut[v] > 0 || dis_cut[v] > 0) && !inner_clk.contains(&v)) {
             const_driver[v] = true;
         }
     }
@@ -3234,7 +3245,16 @@ fn build_report(
     // (The clock gating check the reference infers at the gate is not made here.)
     let data_into_clock = |u: usize, v: usize| -> bool { clock_declared && !clock_reached[u] && clock_reached[v] };
     // (and the fast path takes a register's clock edge from its library edge alone)
+    // (nor does it start a clock on an inner pin that no clock reaches from behind)
+    let inner_start = {
+        let mut fed = std::collections::HashSet::new();
+        for (u, es) in out_edges.iter().enumerate().filter(|(u, _)| clock_reached[*u]) {
+            fed.extend(es.iter().filter(|e| e.to != u && inner_clk.contains(&e.to)).map(|e| e.to));
+        }
+        inner_clk.iter().any(|v| !fed.contains(v))
+    };
     let simple_ctx = simple_ctx
+        && !inner_start
         && !fall_launch
         && !out_edges.iter().enumerate().any(|(u, es)| es.iter().any(|e| data_into_clock(u, e.to)));
 
@@ -3427,6 +3447,11 @@ fn build_report(
                         from[u][l] = sd.from[l];
                     }
                 }
+            }
+            // a clock defined on this pin and nothing arrived (see `inner_clk`)
+            if !arr[u][0].is_finite() && !arr[u][1].is_finite() && inner_clk.contains(&u) && !held[u] {
+                arr[u] = seed_l[u];
+                arr_nom[u] = seed_l[u];
             }
             // the single pass: this vertex's slew is final, so the wires of the net it drives
             if let Some(h) = at_pop {

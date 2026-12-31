@@ -494,6 +494,10 @@ that it does not approximate — it simply has nothing to say:
 
 - **Transparent latches.** There is no D→Q transparent path and no time borrowing. A
   latch-based design is not timed less accurately here; it is not timed.
+- **A clock defined on an inner pin** (an oscillator made of gates, a divider whose own clock is not
+  declared) starts there, also when every arc into the pin is cut. If nothing that is timed reaches
+  the pin from behind, its own slew is 0, so a propagated clock leaves it a little too fast (5 ps in
+  a two-register example on open cells); an ideal clock is not affected.
 - **Generated-clock source latency.** A generated clock's period and edges are derived from
   its master, but its source latency (the master's arrival at the generated clock's pin, for a
   propagated master) is not added, and a generated clock beside its master on one pin
